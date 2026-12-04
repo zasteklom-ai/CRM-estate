@@ -116,9 +116,10 @@ $env:CRM_BASE = "http://127.0.0.1:9000"; python selftest.py     # если се�
 3. Токен вебхука статичный, сравнивается `!=`, хранится в `settings`; нет HMAC и защиты от повтора.
 4. Сессии без срока жизни; токен — в `localStorage` (`web/app.js:13`).
 5. `server.py:598-601` отдаёт клиенту `trace` — недопустимо в проде.
-6. Репозитория git нет. Если инициализируешь — сначала `.gitignore` (`crm.sqlite3*`, `server.log`,
-   `node_modules/`, `.dsh/`, `integrations/.avito_sync_state.json`), потом первый коммит.
-   Пока git нет, откат — копия папки/файла.
+6. Репозиторий: `github.com/zasteklom-ai/CRM-estate`, ветка `main` (remote `origin`). Базы
+   (`crm.sqlite3*`), логи, `node_modules/`, `.dsh/`, `integrations/.avito_sync_state.json` —
+   в `.gitignore`, не коммитить. История начата с чистого листа; старый Initial commit с базой
+   внутри перезаписан force-push'ем.
 
 Это задачи, а не разрешения: каждая закрывается отдельной правкой с тестом.
 
