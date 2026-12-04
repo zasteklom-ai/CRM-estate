@@ -1,0 +1,12 @@
+# данные и логи (не в репозитории — AGENTS.md, долг №6)
+crm.sqlite3*
+crm-clean-check.sqlite3*
+server.log
+clean-check-server.log
+integrations/.avito_sync_state.json
+
+# окружение и кэши
+node_modules/
+__pycache__/
+*.pyc
+.dsh/

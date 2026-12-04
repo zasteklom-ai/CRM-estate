@@ -1,0 +1,388 @@
+openapi: 3.0.3
+info:
+  title: Усадьба·CRM API
+  version: 0.1.0
+  description: >
+    API прототипа CRM для бронирования загородных площадок. Единое окно чатов площадок
+    (Авито, ЦИАН, Яндекс Недвижимость, Яндекс Путешествия, Spitti, Суточно.ру),
+    IP-телефония, автоматическое создание сделки и карточки клиента.
+    Источник истины — server.py; при расхождении прав код, а не эта спецификация.
+servers:
+  - url: http://localhost:8080
+    description: Локальный демо-сервер (python server.py)
+  # TODO: прод-URL и HTTPS — заполнить перед публикацией наружу
+
+tags:
+  - name: auth
+  - name: deals
+  - name: clients
+  - name: chats
+  - name: calls
+  - name: stats
+  - name: admin
+  - name: webhooks
+
+security:
+  - sessionToken: []
+
+paths:
+  /api/login:
+    post:
+      tags: [auth]
+      summary: Вход по логину и паролю
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [login, password]
+              properties:
+                login: { type: string, example: marina }
+                password: { type: string, format: password, example: demo123 }
+      responses:
+        "200":
+          description: Сессионный токен и профиль
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  token: { type: string, example: 8Qk2... }
+                  user: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/deals:
+    get:
+      tags: [deals]
+      summary: Список сделок с фильтрами
+      parameters:
+        - { name: stage, in: query, schema: { type: integer } }
+        - { name: source, in: query, schema: { type: string } }
+        - { name: owner, in: query, schema: { type: integer } }
+        - { name: q, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Сделки, видимые текущему пользователю
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deals:
+                    type: array
+                    items: { $ref: "#/components/schemas/Deal" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [deals]
+      summary: Создать сделку
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                client_id: { type: integer }
+                stage_id: { type: integer }
+                source_id: { type: integer }
+                owner_id: { type: integer }
+                price: { type: number }
+      responses:
+        "201":
+          description: Созданная сделка
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deal: { $ref: "#/components/schemas/Deal" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/deals/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [deals]
+      summary: Карточка сделки с лентой, клиентом и звонками
+      responses:
+        "200":
+          description: Сделка
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deal: { $ref: "#/components/schemas/Deal" }
+                  messages:
+                    type: array
+                    items: { $ref: "#/components/schemas/Message" }
+                  calls:
+                    type: array
+                    items: { $ref: "#/components/schemas/Call" }
+                  client: { $ref: "#/components/schemas/Client" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [deals]
+      summary: Изменить сделку (этап, сумма, ответственный)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                stage_id: { type: integer }
+                price: { type: number }
+                title: { type: string }
+                owner_id: { type: integer }
+      responses:
+        "200": { description: Обновлённая сделка }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [deals]
+      summary: Удалить сделку
+      responses:
+        "200": { description: ok }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /webhook/chat:
+    post:
+      tags: [webhooks]
+      summary: Входящее сообщение площадки (Авито, ЦИАН, сайт и т. д.)
+      description: |
+        Общий токен из Админка → Настройки. Повтор с тем же chat_id не должен дублировать сделку.
+        Ответ содержит deal_id и признак deal_new.
+      security:
+        - webhookToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundChat" }
+      responses:
+        "201":
+          description: Сделка и карточка созданы или дополнены
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message_id: { type: integer }
+                  deal_id: { type: integer }
+                  deal_new: { type: boolean }
+                  client_id: { type: integer }
+                  client_new: { type: boolean }
+                  unread: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: Источник отключён }
+
+  /webhook/call:
+    post:
+      tags: [webhooks]
+      summary: Событие IP-телефонии (Mango Office, UIS, Zadarma, SIP)
+      description: |
+        Создаёт карточку клиента и сделку по номеру, кладёт звонок в ленту.
+        Токен — тот же X-Webhook-Token.
+      security:
+        - webhookToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundCall" }
+      responses:
+        "201":
+          description: Звонок учтён
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  call_id: { type: integer }
+                  deal_id: { type: integer }
+                  deal_new: { type: boolean }
+                  client_id: { type: integer }
+                  status: { type: string }
+                  phone: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /healthz:
+    get:
+      tags: [stats]
+      summary: Проверка живости
+      security: []
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  db: { type: string, example: crm.sqlite3 }
+                  ts: { type: integer }
+
+components:
+  securitySchemes:
+    sessionToken:
+      type: apiKey
+      in: header
+      name: X-Session-Token
+    webhookToken:
+      type: apiKey
+      in: header
+      name: X-Webhook-Token
+
+  parameters:
+    IdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, example: "недостаточно прав: edit_clients" }
+
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        login: { type: string }
+        name: { type: string }
+        phone: { type: string }
+        role: { type: string, enum: [owner, head, manager] }
+        perms: { type: array, items: { type: string } }
+        active: { type: boolean }
+
+    Deal:
+      type: object
+      properties:
+        id: { type: integer }
+        title: { type: string, example: "Свадьба 60 человек, юг" }
+        client_id: { type: integer }
+        stage_id: { type: integer }
+        source_id: { type: integer }
+        owner_id: { type: integer }
+        price: { type: number, example: 300000 }
+        created: { type: integer }
+        updated: { type: integer }
+        last_in: { type: integer }
+        client: { $ref: "#/components/schemas/Client" }
+
+    Client:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string, example: Елена }
+        phone: { type: string, example: "+7 926 555-11-22" }
+        phone_norm: { type: string, example: "79265551122" }
+        source_id: { type: integer }
+        budget: { type: number }
+        people: { type: integer }
+        km: { type: integer }
+        criteria:
+          type: array
+          items: { type: string, enum: [баня, бассейн, банкет, свадьба, близко-к-городу] }
+        directions:
+          type: array
+          items: { type: string, enum: [север, юг, восток] }
+        comment: { type: string }
+        external_ref: { type: string }
+        owner_id: { type: integer }
+
+    Message:
+      type: object
+      properties:
+        id: { type: integer }
+        deal_id: { type: integer }
+        chat_key: { type: string }
+        source_id: { type: integer }
+        dir: { type: string, enum: [in, out] }
+        author: { type: string }
+        text: { type: string }
+        created: { type: integer }
+        unread: { type: integer, enum: [0, 1] }
+
+    Call:
+      type: object
+      properties:
+        id: { type: integer }
+        deal_id: { type: integer }
+        client_id: { type: integer }
+        phone: { type: string }
+        dir: { type: string, enum: [in, out] }
+        status: { type: string, example: answered }
+        dur: { type: integer, description: Длительность в секундах }
+        manager_id: { type: integer }
+        recording: { type: string }
+        note: { type: string }
+
+    InboundChat:
+      type: object
+      required: [platform, text]
+      properties:
+        platform:
+          type: string
+          enum: [avito, cian, sutochno, spitti, yandex_travel, yandex_realty, website, telephony]
+        chat_id: { type: string, description: Идентификатор диалога у площадки }
+        from:
+          type: object
+          properties:
+            name: { type: string, example: Елена }
+            phone: { type: string, example: "+7 926 555-11-22" }
+        text:
+          type: string
+          example: "Ищем дом с бассейном на свадьбу, 60 человек, юг, до 40 км"
+        external_ref: { type: string }
+
+    InboundCall:
+      type: object
+      properties:
+        event: { type: string, example: call_answered }
+        phone: { type: string, example: "+7 916 123-45-67" }
+        status: { type: string, example: answered }
+        duration_sec: { type: integer, example: 214 }
+        recording_url: { type: string }
+        manager_login: { type: string, example: marina }
+        note: { type: string, example: "запрос на банкет 25 человек" }
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Нужен вход или неверный токен
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Недостаточно прав
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Объект не найден
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Конфликт состояния
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
