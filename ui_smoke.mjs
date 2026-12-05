@@ -31,6 +31,7 @@ async function start(token) {
   const w = dom.window;
   w.fetch = (p, o) => fetch(new URL(String(p), BASE + '/'), o);
   w.localStorage.setItem('crm_sid', token);
+  w.confirm = () => true; // jsdom не реализует confirm — в тестах подтверждаем всегда
   w.addEventListener('error', (e) => errors.push('window.onerror: ' + (e.message || e.error)));
   w.eval(fs.readFileSync('web/app.js', 'utf8'));
   return w;
@@ -206,6 +207,61 @@ chk('ссылки на сайт кликабельны', !!w.document.querySelec
   (w.document.querySelector('.msg a[href^="http"]')?.getAttribute('href') || '').slice(0, 50));
 await click(w, '[data-act="cardFromChat"]', 1800);
 chk('переход в карточку из чата', !!w.document.querySelector('.drawer') && !!w.document.getElementById('clSource'));
+
+/* ---------------- массовые действия: сделки ---------------- */
+await click(w, '[data-act="nav"][data-v="deals"]', 1500);
+const dealEls = () => [...w.document.querySelectorAll('.deal')];
+const setChk = async (sel, val) => {
+  const el = w.document.querySelector(sel);
+  if (!el) { errors.push('нет чекбокса: ' + sel); return; }
+  el.checked = val; el.dispatchEvent(new w.Event('change', { bubbles: true })); await sleep(450);
+};
+const n0 = dealEls().length;
+chk('у карточек сделок есть чекбоксы', w.document.querySelectorAll('.deal input[data-chg="dealSel"]').length === n0,
+  n0 + ' шт.');
+await setChk('input[data-chg="dealSelAll"]', true);
+chk('«выбрать все» отмечает все сделки', w.document.querySelectorAll('.deal input[data-chg="dealSel"]:checked').length === n0);
+await setChk('input[data-chg="dealSelAll"]', false);
+const ids2 = dealEls().slice(0, 2).map((el) => el.dataset.id);
+for (const id of ids2) await setChk('.deal[data-id="' + id + '"] input[data-chg="dealSel"]', true);
+chk('выбраны 2 сделки', w.document.querySelectorAll('.deal input[data-chg="dealSel"]:checked').length === 2);
+const stSel = w.document.querySelector('select[data-chg="dealBulkStage"]');
+const stVal = stSel.options[2].value; // options[0] — плейсхолдер «присвоить статус…»
+stSel.value = stVal; stSel.dispatchEvent(new w.Event('change', { bubbles: true })); await sleep(1400);
+const dd2 = await (await fetch(BASE + '/api/deals/' + ids2[0],
+  { headers: { 'X-Session-Token': await login('admin', 'admin123') } })).json();
+chk('статус присвоен массово', String(dd2.deal.stage_id) === String(stVal), dd2.deal.stage_name);
+for (const id of ids2) await setChk('.deal[data-id="' + id + '"] input[data-chg="dealSel"]', true);
+await click(w, '[data-act="dealsBulk"][data-a="archive"]', 1400);
+chk('сделки ушли в архив (нет на доске)', dealEls().length === n0 - 2, dealEls().length + ' из ' + n0);
+await click(w, '[data-act="dealsArch"]', 1400);
+const archIds = () => [...w.document.querySelectorAll('input[data-chg="dealSel"]')].map((x) => x.dataset.id);
+chk('архив клиентов показывает их', ids2.every((id) => archIds().includes(id)), archIds().join(','));
+for (const id of ids2) await setChk('input[data-chg="dealSel"][data-id="' + id + '"]', true);
+await click(w, '[data-act="dealsBulk"][data-a="unarchive"]', 1400);
+await click(w, '[data-act="dealsArch"]', 1400);
+chk('сделки вернулись из архива', dealEls().length === n0, dealEls().length + ' из ' + n0);
+
+/* ---------------- массовые действия: чаты ---------------- */
+await click(w, '[data-act="nav"][data-v="chats"]', 1800);
+const thrEls = () => [...w.document.querySelectorAll('.thread')];
+const t0 = thrEls().length;
+chk('у диалогов есть чекбоксы', w.document.querySelectorAll('.thread input[data-chg="chatSel"]').length === t0,
+  t0 + ' шт.');
+await setChk('input[data-chg="chatSelAll"]', true);
+chk('«выбрать все» в чатах', w.document.querySelectorAll('.thread input[data-chg="chatSel"]:checked').length === t0);
+await setChk('input[data-chg="chatSelAll"]', false);
+const tid = thrEls()[0].dataset.id;
+await setChk('.thread[data-id="' + tid + '"] input[data-chg="chatSel"]', true);
+await click(w, '[data-act="chatsBulk"][data-a="archive"]', 1600);
+chk('диалог ушёл в архив', thrEls().length === t0 - 1 && !w.document.querySelector('.thread[data-id="' + tid + '"]'),
+  thrEls().length + ' из ' + t0);
+await click(w, '[data-act="chatsTab"][data-t="arch"]', 1600);
+chk('архив чатов показывает диалог', !!w.document.querySelector('.thread[data-id="' + tid + '"]'));
+await setChk('.thread[data-id="' + tid + '"] input[data-chg="chatSel"]', true);
+await click(w, '[data-act="chatsBulk"][data-a="unarchive"]', 1600);
+await click(w, '[data-act="chatsTab"][data-t="active"]', 1600);
+chk('диалог возвращён из архива', thrEls().length === t0 && !!w.document.querySelector('.thread[data-id="' + tid + '"]'));
 
 /* ---------------- admin ---------------- */
 await click(w, '[data-act="nav"][data-v="admin"]', 1500);

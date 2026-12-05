@@ -1144,6 +1144,68 @@ class H(BaseHTTPRequestHandler):
         log(u["id"], "deal_delete", "deal", did)
         self.json({"ok": True})
 
+    # ---------- массовые действия над сделками и чатами (чат = лента сделки)
+    def _bulk_deals(self, ids, action, stage_id=None):
+        """Общая часть bulk-эндпоинтов: загрузка, проверка владельца, применение."""
+        u = self.user()
+        ph = ",".join("?" for _ in ids)
+        rows = allrows("SELECT id, owner_id FROM deals WHERE id IN (%s)" % ph, ids)
+        if len(rows) != len(ids):
+            raise ApiError("часть записей не найдена — обновите список", 404)
+        if action != "delete" and "view_all_deals" not in perms_of(u):
+            if any(r["owner_id"] != u["id"] for r in rows):
+                raise ApiError("в выборке есть чужие сделки — массовые действия только со своими", 403)
+        if action == "read":
+            run("UPDATE messages SET unread=0 WHERE unread=1 AND deal_id IN (%s)" % ph, ids)
+        elif action in ("archive", "unarchive"):
+            run("UPDATE deals SET archived=?, updated=? WHERE id IN (%s)" % ph,
+                [1 if action == "archive" else 0, now()] + ids)
+        elif action == "stage":
+            run("UPDATE deals SET stage_id=?, updated=? WHERE id IN (%s)" % ph, [stage_id, now()] + ids)
+        elif action == "delete":
+            for did in ids:
+                run("DELETE FROM messages WHERE deal_id=?", (did,))
+                run("DELETE FROM tasks WHERE deal_id=?", (did,))
+                run("UPDATE calls SET deal_id=NULL WHERE deal_id=?", (did,))
+                run("DELETE FROM deals WHERE id=?", (did,))
+        log(u["id"], "bulk_" + action, "deal", None, {"ids": ids})
+        return len(ids)
+
+    @route("POST", "/api/chats/bulk")
+    def h_chats_bulk(self):
+        self.user()
+        action = (self.body.get("action") or "").strip()
+        if action not in ("read", "archive", "unarchive", "delete"):
+            raise ApiError("action должен быть одним из: read, archive, unarchive, delete", 400)
+        if action == "delete":
+            self.need("delete_records")
+        elif action != "read":
+            self.need("edit_clients")
+        ids = bulk_ids(self.body.get("ids"))
+        self.json({"ok": True, "done": self._bulk_deals(ids, action)})
+
+    @route("POST", "/api/deals/bulk")
+    def h_deals_bulk(self):
+        self.user()
+        b = self.body
+        action = (b.get("action") or "").strip()
+        if action not in ("archive", "unarchive", "stage", "delete"):
+            raise ApiError("action должен быть одним из: archive, unarchive, stage, delete", 400)
+        if action == "delete":
+            self.need("delete_records")
+        else:
+            self.need("edit_clients")
+        stage_id = None
+        if action == "stage":
+            try:
+                stage_id = int(b.get("stage_id"))
+            except (TypeError, ValueError):
+                raise ApiError("нужен stage_id — id этапа воронки", 400)
+            if not onerow("SELECT id FROM stages WHERE id=?", (stage_id,)):
+                raise ApiError("этап не найден", 400)
+        ids = bulk_ids(b.get("ids"))
+        self.json({"ok": True, "done": self._bulk_deals(ids, action, stage_id)})
+
     @route("POST", "/api/clients")
     def h_create_client(self):
         u = self.user()

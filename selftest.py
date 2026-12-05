@@ -369,6 +369,78 @@ chk("done flag persisted with done_at", bool(d1) and d1[0]["done"] == 1 and bool
 s, tu = call("/api/tasks/%d" % t1["task_id"], {"done": False}, method="PATCH", token=TOK)
 chk("task reopened", s == 200 and tu["task"]["done"] == 0, tu.get("task", {}).get("done"))
 
+# --- массовые действия: прочитано, архив чатов/клиентов, статус, удаление
+s, b1 = call("/webhook/chat", {"platform": "website", "chat_id": "bulk-a-" + RUN,
+        "from": {"name": "Архив Первый", "phone": "+7 900 400-00-01"}, "text": "первый диалог"},
+        hdr={"X-Webhook-Token": WH2})
+s, b2 = call("/webhook/chat", {"platform": "website", "chat_id": "bulk-b-" + RUN,
+        "from": {"name": "Архив Второй", "phone": "+7 900 400-00-02"}, "text": "второй диалог"},
+        hdr={"X-Webhook-Token": WH2})
+B1, B2 = b1["deal_id"], b2["deal_id"]
+chk("bulk setup: два диалога с unread", b1["deal_new"] and b2["deal_new"]
+    and b1["unread"] == 1 and b2["unread"] == 1, (B1, B2))
+s, r = call("/api/chats/bulk", {"ids": [B1, B2], "action": "read"}, token=TOK)
+chk("bulk: отметить прочитанными", s == 200 and r.get("ok") and r.get("done") == 2, r)
+s, dd = call("/api/deals/%d" % B1, token=TOK)
+chk("bulk read: unread обнулился", dd["deal"]["unread"] == 0, dd["deal"]["unread"])
+s, r = call("/api/chats/bulk", {"ids": [B1, B2], "action": "archive"}, token=TOK)
+chk("bulk: чаты в архив", s == 200 and r.get("done") == 2, r)
+s, dd = call("/api/deals/%d" % B1, token=TOK)
+chk("bulk: архивная сделка открывается, флаг archived=1", s == 200 and dd["deal"].get("archived") == 1,
+    dd["deal"].get("archived"))
+s, ch = call("/api/chats", token=TOK)
+chk("bulk: архивные скрыты из чатов", all(t["deal_id"] not in (B1, B2) for t in ch["threads"]),
+    len(ch["threads"]))
+s, cha = call("/api/chats?archived=1", token=TOK)
+chk("bulk: архив чатов их показывает", all(any(t["deal_id"] == x for t in cha["threads"]) for x in (B1, B2)),
+    len(cha["threads"]))
+s, dl = call("/api/deals", token=TOK)
+chk("bulk: архивные скрыты из сделок", all(d["id"] not in (B1, B2) for d in dl["deals"]), len(dl["deals"]))
+s, dla = call("/api/deals?archived=1", token=TOK)
+chk("bulk: архив клиентов их показывает", all(any(d["id"] == x for d in dla["deals"]) for x in (B1, B2)),
+    len(dla["deals"]))
+s, r = call("/api/deals/bulk", {"ids": [B1, B2], "action": "unarchive"}, token=TOK)
+chk("bulk: вернуть из архива", s == 200 and r.get("done") == 2, r)
+s, dl = call("/api/deals", token=TOK)
+chk("bulk: сделки снова в списке", any(d["id"] == B1 for d in dl["deals"])
+    and any(d["id"] == B2 for d in dl["deals"]))
+STG = dl["stages"][1]["id"]
+s, r = call("/api/deals/bulk", {"ids": [B1, B2], "action": "stage", "stage_id": STG}, token=TOK)
+chk("bulk: присвоить статус", s == 200 and r.get("done") == 2, r)
+s, dd = call("/api/deals/%d" % B2, token=TOK)
+chk("bulk: статус применился", dd["deal"]["stage_id"] == STG, dd["deal"]["stage_name"])
+# новое входящее само возвращает диалог из архива
+call("/api/deals/bulk", {"ids": [B1], "action": "archive"}, token=TOK)
+s, m9 = call("/webhook/chat", {"platform": "website", "chat_id": "bulk-a-" + RUN,
+        "from": {"name": "Архив Первый", "phone": "+7 900 400-00-01"}, "text": "это снова я"},
+        hdr={"X-Webhook-Token": WH2})
+chk("bulk: входящее в архивную сделку -> та же сделка", s == 201 and m9["deal_id"] == B1
+    and not m9["deal_new"], m9)
+s, dd = call("/api/deals/%d" % B1, token=TOK)
+chk("bulk: входящее сняло архив", dd["deal"].get("archived") == 0, dd["deal"].get("archived"))
+# валидация и права
+s, r = call("/api/deals/bulk", {"ids": [], "action": "archive"}, token=TOK)
+chk("bulk: пустой ids -> 400", s == 400, r)
+s, r = call("/api/chats/bulk", {"ids": [B1], "action": "explode"}, token=TOK)
+chk("bulk: неизвестный action -> 400", s == 400, r)
+s, r = call("/api/deals/bulk", {"ids": [B1], "action": "stage", "stage_id": 999999}, token=TOK)
+chk("bulk: несуществующий этап -> 400", s == 400, r)
+s, r = call("/api/chats/bulk", {"ids": [999999], "action": "read"}, token=TOK)
+chk("bulk: неизвестный id -> 404", s == 404, r)
+s, r = call("/api/deals/bulk", {"ids": [B1], "action": "delete"}, token=ml["token"])
+chk("bulk: менеджеру удаление запрещено -> 403", s == 403, r)
+s, au = call("/api/admin/users", token=TOK)
+OLGA = next(x["id"] for x in au["users"] if x["login"] == "olga")
+call("/api/deals/%d" % B1, {"owner_id": OLGA}, method="PATCH", token=TOK)
+s, r = call("/api/deals/bulk", {"ids": [B1], "action": "archive"}, token=ml["token"])
+chk("bulk: менеджер не архивирует чужое -> 403", s == 403, r)
+s, r = call("/api/deals/bulk", {"ids": [B1, B2], "action": "delete"}, token=TOK)
+chk("bulk: удаление", s == 200 and r.get("done") == 2, r)
+s, r = call("/api/deals/%d" % B1, token=TOK)
+chk("bulk: удалённая сделка не находится", s == 404, r)
+s, r = call("/api/deals/bulk", {"ids": [B1], "action": "delete"}, token=TOK)
+chk("bulk: повторное удаление -> 404", s == 404, r)
+
 # static
 r = json.dumps({"x": 1})
 import urllib.request as u

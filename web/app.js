@@ -5,6 +5,7 @@ const S = {
   threads: [], threadId: null, clients: [], calls: [], stats: null, card: null, tasks: [],
   admin: { users: [], sources: [], stages: [], settings: null }, log: [],
   clientFilter: { q: '', source: '', criteria: '' }, expanded: {}, newMode: false, ofm: null, sendLinks: null,
+  chatSel: {}, dealSel: {}, chatsArch: false, dealsArch: false,
 };
 const tok = () => localStorage.getItem('crm_sid') || '';
 const $ = (id) => document.getElementById(id);
@@ -60,8 +61,8 @@ async function boot() {
 async function goto(view, force) {
   S.view = view; S.card = null;
   try {
-    if (view === 'deals') { const d = await api('/api/deals' + dealQuery()); Object.assign(S, { deals: d.deals, stages: d.stages, sources: d.sources, users: d.users }); }
-    if (view === 'chats') { const d = await api('/api/chats'); S.threads = d.threads || []; if (!S.threadId || !S.threads.some((t) => t.deal_id === S.threadId)) S.threadId = S.threads[0] && S.threads[0].deal_id; if (S.threadId) await openCard(S.threadId, true); }
+    if (view === 'deals') { const d = await api('/api/deals' + dealQuery() + (S.dealsArch ? '&archived=1' : '')); Object.assign(S, { deals: d.deals, stages: d.stages, sources: d.sources, users: d.users }); S.dealSel = pruneSel(S.dealSel, S.deals.map((x) => x.id)); }
+    if (view === 'chats') { const d = await api('/api/chats' + (S.chatsArch ? '?archived=1' : '')); S.threads = d.threads || []; S.chatSel = pruneSel(S.chatSel, S.threads.map((t) => t.deal_id)); if (!S.threadId || !S.threads.some((t) => t.deal_id === S.threadId)) S.threadId = S.threads[0] && S.threads[0].deal_id; if (S.threadId) await openCard(S.threadId, true); }
     if (view === 'clients') { const d = await api('/api/clients' + clientQuery()); S.clients = d.clients; }
     if (view === 'tasks') { const d = await api('/api/tasks'); S.tasks = d.tasks; }
     if (view === 'calls') { const d = await api('/api/calls'); S.calls = d.calls; S.meta.telephony = d.telephony; }
@@ -72,6 +73,7 @@ async function goto(view, force) {
   render();
 }
 const dealQuery = () => '?' + new URLSearchParams(Object.entries(S.filters).filter(([, v]) => v));
+const pruneSel = (sel, ids) => { const keep = {}; ids.forEach((id) => { if (sel[id]) keep[id] = true; }); return keep; };
 const clientQuery = () => '?' + new URLSearchParams(Object.entries(S.clientFilter).filter(([, v]) => v));
 async function loadAdmin(force) {
   const t = S.adminTab;
@@ -158,6 +160,7 @@ function dealsPage() {
   return `<div class="page"><div class="page-head"><div><h1>Сделки — воронка бронирования</h1>
       <div class="sub">${S.deals.length} видно · прав: ${can('view_all_deals') ? 'все сделки' : 'только мои'}</div></div>
     <div class="head-actions">
+      <button class="btn ghost" data-act="dealsArch">${S.dealsArch ? '← К воронке' : 'Архив клиентов'}</button>
       ${can('edit_clients') ? '<button class="btn" data-act="newDeal">+ Новая сделка</button>' : ''}
     </div></div>
     <div class="toolbar">
@@ -168,10 +171,36 @@ function dealsPage() {
       <button class="btn ghost sm" data-act="clearFilters">Сбросить</button>
       <span style="color:var(--muted);font-size:12px;margin-left:auto">перетаскивайте карточки между этапами</span>
     </div>
-    <div class="kanban">${cols}</div></div>`;
+    ${dealSelBar()}
+    ${S.dealsArch ? dealArchiveTable() : `<div class="kanban">${cols}</div>`}</div>`;
+}
+function dealSelBar() {
+  if (!can('edit_clients') && !can('delete_records')) return '';
+  const n = Object.keys(S.dealSel).length;
+  const stages = S.stages.slice().sort((a, b) => a.sort - b.sort);
+  return `<div class="selbar">
+    <label class="switch" style="margin:0"><input type="checkbox" data-chg="dealSelAll"${S.deals.length && n === S.deals.length ? ' checked' : ''}> выбрать все</label>
+    <span class="selbar-n">${n ? 'выбрано: ' + n : ''}</span>
+    ${can('edit_clients') ? `<select class="inp" data-chg="dealBulkStage"${n ? '' : ' disabled'}><option value="">присвоить статус…</option>${stages.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>
+    ${S.dealsArch
+      ? `<button class="btn ghost sm" data-act="dealsBulk" data-a="unarchive"${n ? '' : ' disabled'}>Вернуть из архива</button>`
+      : `<button class="btn ghost sm" data-act="dealsBulk" data-a="archive"${n ? '' : ' disabled'}>В архив</button>`}` : ''}
+    ${can('delete_records') ? `<button class="btn danger sm" data-act="dealsBulk" data-a="delete"${n ? '' : ' disabled'}>Удалить</button>` : ''}
+  </div>`;
+}
+function dealArchiveTable() {
+  const rows = S.deals.map((d) => `<tr class="click" data-act="openDeal" data-id="${d.id}">
+    <td><input type="checkbox" data-chg="dealSel" data-id="${d.id}"${S.dealSel[d.id] ? ' checked' : ''}></td>
+    <td><b>${esc(d.client_name || 'Без имени')}</b><br><span style="color:var(--muted);font-size:12px">${esc(d.phone_pretty || '')}</span></td>
+    <td>${srcPill(d)}</td><td>${esc(d.stage_name || '')}</td><td class="num">${money(d.price)}</td>
+    <td>${esc(d.owner_name || '—')}</td><td style="font-size:12px;color:var(--muted)">${dt(d.updated)}</td></tr>`).join('');
+  return `<table class="table"><thead><tr><th style="width:30px"></th><th>Клиент</th><th>Источник</th><th>Этап</th>
+    <th>Сумма</th><th>Ответственный</th><th>Обновлена</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7" class="empty">архив пуст</td></tr>'}</tbody></table>`;
 }
 function dealCard(d) {
   return `<div class="deal" data-id="${d.id}" data-act="openDeal" draggable="true" style="border-left-color:${esc(d.stage_color)}">
+    <input type="checkbox" class="deal-sel" data-chg="dealSel" data-id="${d.id}"${S.dealSel[d.id] ? ' checked' : ''}>
     <div class="deal-title"><span>${esc(d.client_name || 'Без имени')}</span>${d.unread ? `<span class="unread-dot">${d.unread}</span>` : ''}</div>
     <div class="deal-phone">${esc(d.phone_pretty || 'телефон не указан')}</div>
     <div class="deal-row">${srcPill(d)}${chipsRow(d)}</div>
@@ -182,7 +211,9 @@ function dealCard(d) {
 
 /* ---------------------------------------------------------------- chats */
 function chatsPage() {
+  const n = Object.keys(S.chatSel).length;
   const list = S.threads.map((t, i) => `<div class="thread${S.threadId === t.deal_id ? ' active' : ''}" data-act="openThread" data-id="${t.deal_id}">
+    <input type="checkbox" class="thread-sel" data-chg="chatSel" data-id="${t.deal_id}"${S.chatSel[t.deal_id] ? ' checked' : ''}>
     <div class="avatar" style="background:${t.unread ? 'var(--red)' : 'var(--blue)'}">${t.unread || initials(t.client_name)}</div>
     <div style="min-width:0"><div class="who">${esc(t.client_name)} ${t.source_code ? `<span class="badge-src">${esc(t.source_name)}</span>` : ''}</div>
       <div class="last">${esc((t.last_text || 'нет сообщений').slice(0, 60))}</div>
@@ -201,9 +232,22 @@ function chatsPage() {
       <button class="btn" data-act="sendReply" data-target="chatReply">Отправить</button>
       <button class="btn ghost" data-act="openOffers" title="Отправить подборку предложений с сайта">Подборка</button></div>` : ''}
   </div>` : '<div class="empty">нет чатов</div>';
+  const selbar = `<div class="selbar">
+    <label class="switch" style="margin:0"><input type="checkbox" data-chg="chatSelAll"${S.threads.length && n === S.threads.length ? ' checked' : ''}> все</label>
+    <span class="selbar-n">${n ? 'выбрано: ' + n : ''}</span>
+    <button class="btn ghost sm" data-act="chatsBulk" data-a="read"${n ? '' : ' disabled'}>Прочитано</button>
+    ${can('edit_clients') ? (S.chatsArch
+      ? `<button class="btn ghost sm" data-act="chatsBulk" data-a="unarchive"${n ? '' : ' disabled'}>Вернуть</button>`
+      : `<button class="btn ghost sm" data-act="chatsBulk" data-a="archive"${n ? '' : ' disabled'}>В архив</button>`) : ''}
+    ${can('delete_records') ? `<button class="btn danger sm" data-act="chatsBulk" data-a="delete"${n ? '' : ' disabled'}>Удалить</button>` : ''}
+  </div>`;
+  const tabs = `<div class="admin-tabs" style="margin-bottom:10px">
+    <div class="admin-tab${S.chatsArch ? '' : ' active'}" data-act="chatsTab" data-t="active">Диалоги</div>
+    <div class="admin-tab${S.chatsArch ? ' active' : ''}" data-act="chatsTab" data-t="arch">Архив чатов</div></div>`;
   return `<div class="page"><div class="page-head"><div><h1>Чаты площадок</h1>
       <div class="sub">Авито · ЦИАН · Яндекс · Spitti · Суточно · сайт — единое окно. Новый диалог = новая сделка.</div></div></div>
-    <div class="threads"><div class="thread-list">${list || '<div class="empty">пусто</div>'}</div>${pane}</div></div>`;
+    ${tabs}
+    <div class="threads"><div>${selbar}<div class="thread-list">${list || (S.chatsArch ? '<div class="empty">архив пуст</div>' : '<div class="empty">пусто</div>')}</div></div>${pane}</div></div>`;
 }
 const DELIVERY_LABEL = { pending: '⏳ в очереди на отправку', sent: '✓ доставлено на площадку', failed: '⚠ не доставлено' };
 function msgsHtml(msgs) {
@@ -410,7 +454,7 @@ function drawer() {
   return `<div class="drawer"><div class="drawer-head">
       <div class="avatar">${esc(initials(d.client_name))}</div>
       <div><h2>${esc(d.client_name || 'Новый клиент')}</h2>
-        <div class="meta">${esc(d.phone_pretty || 'телефон не указан')} · ${esc(d.source_name || 'без источника')}${d.listing_url ? ` · <a href="${esc(d.listing_url)}" target="_blank" rel="noopener">объявление</a>` : ''} · <span class="pill" style="background:${esc(d.stage_color)};color:#fff">${esc(d.stage_name)}</span></div></div>
+        <div class="meta">${esc(d.phone_pretty || 'телефон не указан')} · ${esc(d.source_name || 'без источника')}${d.listing_url ? ` · <a href="${esc(d.listing_url)}" target="_blank" rel="noopener">объявление</a>` : ''} · <span class="pill" style="background:${esc(d.stage_color)};color:#fff">${esc(d.stage_name)}</span>${d.archived ? ' <span class="pill mute">в архиве</span>' : ''}</div></div>
       <button class="btn ghost sm" style="margin-left:auto" data-act="closeCard">✕</button></div>
     <div class="tabs">${tabs.map(([k, l]) => `<div class="tab${S.cardTab === k ? ' active' : ''}" data-act="cardTab" data-t="${k}">${l}</div>`).join('')}</div>
     <div class="drawer-body">${body}</div></div>`;
@@ -916,6 +960,32 @@ const ACTS = {
   async clearFilters() { S.filters = { q: '', source: '', owner: '' }; await goto('deals'); },
   async clearClients() { S.clientFilter = { q: '', source: '', criteria: '' }; await goto('clients'); },
   async cCrit(el) { S.clientFilter.criteria = S.clientFilter.criteria === el.dataset.v ? '' : el.dataset.v; await goto('clients'); },
+  async chatsTab(el) { S.chatsArch = el.dataset.t === 'arch'; S.chatSel = {}; S.threadId = null; await goto('chats'); },
+  async dealsArch() { S.dealsArch = !S.dealsArch; S.dealSel = {}; S.card = null; await goto('deals'); },
+  async chatsBulk(el) {
+    const ids = Object.keys(S.chatSel).map(Number);
+    if (!ids.length) return;
+    const a = el.dataset.a;
+    if (a === 'delete' && !confirm('Удалить выбранные диалоги (' + ids.length + ') вместе со сделками и перепиской?')) return;
+    try {
+      const r = await api('/api/chats/bulk', { ids, action: a });
+      toast({ read: 'Отмечено прочитанным: ', archive: 'В архиве: ', unarchive: 'Возвращено из архива: ', delete: 'Удалено: ' }[a] + r.done);
+      S.chatSel = {};
+      await goto('chats');
+    } catch (e) { toast(e.message, true); }
+  },
+  async dealsBulk(el) {
+    const ids = Object.keys(S.dealSel).map(Number);
+    if (!ids.length) return;
+    const a = el.dataset.a;
+    if (a === 'delete' && !confirm('Удалить выбранные сделки (' + ids.length + ') вместе с перепиской и задачами?')) return;
+    try {
+      const r = await api('/api/deals/bulk', { ids, action: a });
+      toast({ archive: 'В архиве: ', unarchive: 'Возвращено из архива: ', delete: 'Удалено: ' }[a] + r.done);
+      S.dealSel = {}; S.card = null;
+      await goto('deals');
+    } catch (e) { toast(e.message, true); }
+  },
 };
 
 const CHANGES = {
@@ -940,6 +1010,24 @@ const CHANGES = {
     catch (e) { toast(e.message, true); el.checked = !el.checked; }
   },
   ofMessenger(el) { if (S.ofm) S.ofm.messenger = el.value; },
+  chatSel(el) { if (el.checked) S.chatSel[el.dataset.id] = true; else delete S.chatSel[el.dataset.id]; render(); },
+  chatSelAll(el) { S.chatSel = {}; if (el.checked) S.threads.forEach((t) => { S.chatSel[t.deal_id] = true; }); render(); },
+  dealSel(el) { if (el.checked) S.dealSel[el.dataset.id] = true; else delete S.dealSel[el.dataset.id]; render(); },
+  dealSelAll(el) { S.dealSel = {}; if (el.checked) S.deals.forEach((d) => { S.dealSel[d.id] = true; }); render(); },
+  async dealBulkStage(el) {
+    const sid = el.value;
+    if (!sid) return;
+    const ids = Object.keys(S.dealSel).map(Number);
+    const st = S.stages.find((x) => x.id == sid);
+    if (!ids.length || !st) { render(); return; }
+    if (!confirm('Присвоить этап «' + st.name + '» выбранным сделкам (' + ids.length + ')?')) { render(); return; }
+    try {
+      const r = await api('/api/deals/bulk', { ids, action: 'stage', stage_id: Number(sid) });
+      toast('Статус обновлён: ' + r.done);
+      S.dealSel = {};
+      await goto('deals');
+    } catch (e) { toast(e.message, true); }
+  },
 };
 
 function hookDrag() {
@@ -965,6 +1053,7 @@ function hookDrag() {
 
 /* ---------------------------------------------------------------- wiring */
 document.addEventListener('click', (e) => {
+  if (e.target.matches('input[data-chg]')) return; // чекбоксы выбора строк обрабатываются через change
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const fn = ACTS[el.dataset.act];

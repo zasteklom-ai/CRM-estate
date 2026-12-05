@@ -27,8 +27,8 @@ Remove-Item crm.sqlite3* -Force                   # сброс демо-данн
 Тесты работают **против живого сервера** — сначала подними его в отдельном терминале или фоновой задаче:
 
 ```powershell
-python selftest.py     # ~107 проверок API: права, вебхуки, CRUD админки, единый чат, подборка, задачи
-node ui_smoke.mjs      # ~58 проверок UI в jsdom; нужен npm i jsdom
+python selftest.py     # ~124 проверки API: права, вебхуки, CRUD админки, единый чат, подборка, задачи, массовые действия
+node ui_smoke.mjs      # ~70 проверок UI в jsdom; нужен npm i jsdom
 $env:CRM_BASE = "http://127.0.0.1:9000"; python selftest.py     # если сервер на другом порту
 ```
 

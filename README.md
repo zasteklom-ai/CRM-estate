@@ -28,8 +28,8 @@ python3 server.py                      # http://localhost:8080  (CRM_PORT=9000 p
 ## Тесты
 
 ```bash
-python3 selftest.py     # 108 проверок API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка, задачи
-node ui_smoke.mjs       # 58 проверок интерфейса в jsdom против живого сервера (нужен npm i jsdom)
+python3 selftest.py     # 124 проверки API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка, задачи, массовые действия
+node ui_smoke.mjs       # 70 проверок интерфейса в jsdom против живого сервера (нужен npm i jsdom)
 ```
 
 ## Карта кода
@@ -51,7 +51,7 @@ sources(id, code, name, kind[chat|telephony], api_state, enabled, position, mana
 clients(id, name, phone, phone_norm, source_id, budget, people, km, criteria[], directions[],
         comment, external_ref, owner_id, created, updated)
 deals(id, title, client_id, stage_id, source_id, owner_id, price, listing_url,
-      created, updated, last_in)
+      archived, created, updated, last_in)   -- archived=1: скрыта из воронки/чатов (архив)
 stages(id, name, sort, prob, color, outcome[win|lose|null])
 messages(id, deal_id, chat_key, source_id, dir[in|out], author, text, created, unread)
 offers(id, name, url, direction, capacity, amenities, price_text, active, position)
@@ -134,6 +134,29 @@ GET   /api/tasks                     # задачи по сроку (due_at ASC)
 POST  /api/deals/<id>/tasks          # { "due_at": "2026-12-10T15:00", "comment": "Перезвонить" }
                                      # -> 201 { ok, task_id }
 PATCH /api/tasks/<id>                # { "done": true } | { "due_at": …, "comment": …, "assignee_id": … }
+```
+
+## Массовые действия и архивы
+
+В «Чатах» и на канбане «Сделок» у каждой строки/карточки есть чекбокс, над списком — «выбрать все»
+и панель действий. Чат в CRM — это лента сделки, поэтому архив один: действие «в архив» доступно
+и из чатов, и из сделок; архивные записи скрываются из воронки, ленты чатов и дашборда, но карточка
+открывается (плашка «в архиве»). Архив чатов — вкладка «Архив чатов» в разделе «Чаты», архив
+клиентов — кнопка «Архив клиентов» в разделе «Сделки»; оттуда записи возвращаются («Вернуть») или
+удаляются. Новое входящее сообщение само возвращает диалог из архива в работу. Удаление сделки
+убирает переписку и задачи, звонки остаются без привязки (как при одиночном удалении).
+
+Права: «прочитано» — любой пользователь (только свои сделки без `view_all_deals`), архив/статус —
+`edit_clients`, удаление — `delete_records`; чужие сделки в выборке дают 403 (кроме удаления —
+оно, как и одиночное, регулируется только правом `delete_records`). За раз — до 200 записей.
+
+```http
+GET  /api/deals?archived=1           # архив сделок/клиентов (по умолчанию — только активные)
+GET  /api/chats?archived=1           # архив чатов
+POST /api/chats/bulk                 # { "ids": [1, 2], "action": "read|archive|unarchive|delete" }
+POST /api/deals/bulk                 # { "ids": [1, 2], "action": "archive|unarchive|delete" }
+                                     # или { "action": "stage", "stage_id": 3 } — присвоить этап
+                                     # -> { ok, done }
 ```
 
 ## Контракт входящих вебхуков
