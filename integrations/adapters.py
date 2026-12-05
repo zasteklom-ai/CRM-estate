@@ -47,8 +47,17 @@ def avito(ev: dict) -> dict:
            поэтому карточка создаётся по chat_id, а телефон добирается при первом звонке/слове.
     [FACT] у каждого сообщения есть свой id — он уходит в provider_message_id,
            по нему CRM отбрасывает повторы поллинга.
+    [FACT] направление сообщения (in/out) уходит в direction — CRM сохраняет
+           исходящие ответы менеджера из Авито без unread и без сдвига last_in.
     [CHECK] точные имена полей и scope'ы — по документации вашего кабинета (они менялись).
+    [CHECK] listing_url — ссылка на объявление, по которому пишет гость; приходит в
+           context.value.url чата. Если Авито её не отдал, собираем короткую
+           https://www.avito.ru/item/<id> — формат редиректа уточнить на живом объявлении.
     """
+    listing = ev.get("listing") or {}
+    listing_url = listing.get("url") or ""
+    if not listing_url and listing.get("id"):
+        listing_url = "https://www.avito.ru/item/%s" % listing["id"]  # [CHECK]
     return {
         "platform": "avito",
         "chat_id": str(ev.get("chat_id") or ev.get("chat", {}).get("id")),
@@ -57,6 +66,9 @@ def avito(ev: dict) -> dict:
         "text": ev.get("message", {}).get("body") or ev.get("text") or "",
         "phone": None,                       # см. [FACT]
         "external_ref": "avito:" + str(ev.get("chat_id") or ev.get("listing", {}).get("id") or ""),
+        "listing_url": listing_url,
+        "direction": ev.get("direction") or "in",
+        "author": ev.get("author"),
     }
 
 
@@ -65,18 +77,28 @@ def avito_message(chat: dict, msg: dict, account_user_id) -> dict:
 
     [FACT] чат: id, users[{id, name}], context.value.id — id объявления;
            сообщение: id, author_id, created (unix), type, content.text.
-    [CHECK] поля direction у сообщения может не быть — входящим считаем author_id != наш user_id.
+    [FACT] у сообщения v3 есть direction («in»/«out»); если его нет — входящим
+           считаем author_id != наш user_id [CHECK].
+    [CHECK] context.value.url — ссылка на объявление; набор полей context.value
+           (url, title, price_string…) зависит от типа чата, проверить на живом аккаунте.
     """
     guest = next((u for u in chat.get("users", []) if u.get("id") != account_user_id), {})
-    item_id = ((chat.get("context") or {}).get("value") or {}).get("id")
+    ctx_value = (chat.get("context") or {}).get("value") or {}
+    item_id = ctx_value.get("id")
+    item_url = ctx_value.get("url") or ""
     content = msg.get("content") or {}
     text = content.get("text") or ("[вложение: %s]" % (msg.get("type") or "?"))
+    direction = msg.get("direction")
+    if direction not in ("in", "out"):
+        direction = "in" if msg.get("author_id") != account_user_id else "out"
     return {
         "chat_id": str(chat.get("id")),
         "provider_message_id": str(msg.get("id") or ""),
         "from": {"user": {"name": guest.get("name")}},
         "message": {"id": str(msg.get("id") or ""), "body": text},
-        "listing": {"id": item_id},
+        "listing": {"id": item_id, "url": item_url},
+        "direction": direction,
+        "author": "Менеджер" if direction == "out" else None,
     }
 
 
@@ -234,10 +256,14 @@ if __name__ == "__main__":
     for name, ev in samples.items():
         print("%-14s → %s" % (name, json.dumps(ADAPTERS[name](ev), ensure_ascii=False)))
     live_chat = {"id": "c-200", "users": [{"id": 10, "name": "Сосновый берег"}, {"id": 77, "name": "Елена"}],
-                 "context": {"type": "item", "value": {"id": 8123456789}}}
+                 "context": {"type": "item", "value": {"id": 8123456789,
+                             "url": "https://www.avito.ru/moskva/doma/usadba_sosnovyy_bereg_8123456789"}}}
     live_msg = {"id": "m-9001", "author_id": 77, "created": 1731484800, "type": "text",
                 "content": {"text": "свободно ли 14-16 июня на 20 человек?"}}
     print("avito_live    →", json.dumps(avito(avito_message(live_chat, live_msg, 10)), ensure_ascii=False))
+    live_out = {"id": "m-9002", "author_id": 10, "created": 1731488400, "type": "text",
+                "direction": "out", "content": {"text": "Да, свободно! Ждём вас"}}
+    print("avito_out     →", json.dumps(avito(avito_message(live_chat, live_out, 10)), ensure_ascii=False))
     print("call(mango)  →", json.dumps(norm_call(
         {"event": "call_answered", "caller_number": "+79161234567", "duration": 214,
          "internal": "marina", "recording_url": "https://mango/rec.wav"}, "mango"), ensure_ascii=False))

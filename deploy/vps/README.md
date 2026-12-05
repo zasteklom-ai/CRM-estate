@@ -57,7 +57,33 @@ scp crm-deploy.tgz root@<IP>:~/
 cd ~/crm && tar xzf ~/crm-deploy.tgz && systemctl restart crm
 ```
 
-## 5. Бэкапы базы (cron на сервере)
+## 5. Синхронизация Авито (служба crm-avito-sync)
+
+Без запущенного `integrations/avito_sync.py` входящие сообщения Авито не попадают в CRM,
+а ответы менеджеров висят в очереди `outbox` со статусом «в очереди». На сервере это
+systemd-служба `crm-avito-sync`:
+
+```bash
+# секреты — в root-only env-файл (НЕ в юнит и НЕ в репозиторий):
+cat > /etc/crm-avito-sync.env <<EOF
+AVITO_CLIENT_ID=...
+AVITO_CLIENT_SECRET=...
+CRM_WEBHOOK_TOKEN=<из Админка → Настройки>
+CRM_BASE=http://127.0.0.1:8080
+CRM_DB=/root/crm/crm.sqlite3
+AVITO_SYNC_INTERVAL=60
+EOF
+chmod 600 /etc/crm-avito-sync.env
+cp ~/crm/deploy/vps/crm-avito-sync.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now crm-avito-sync
+journalctl -u crm-avito-sync -f   # логи: проходы, доставки, ошибки
+```
+
+Важно: служба должна работать на том же хосте, что и CRM (читает `outbox` из файла базы).
+Первый запуск без state-файла историю не импортирует; разовый импорт за N часов —
+`python3 integrations/avito_sync.py --import-recent N` с теми же переменными окружения.
+
+## 6. Бэкапы базы (cron на сервере)
 
 ```bash
 mkdir -p ~/backups

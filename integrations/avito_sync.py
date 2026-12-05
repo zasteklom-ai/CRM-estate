@@ -4,9 +4,11 @@
 Синхронизация сообщений Авито → CRM через официальный Messenger API (поллинг).
 
 Цикл: OAuth2 client_credentials → GET /core/v1/accounts/self → список чатов
-/messenger/v2 → новые сообщения /messenger/v3 → adapters.avito_message() →
-POST /webhook/chat. Дубликаты отсекает CRM по provider_message_id; state-файл
-здесь лишь не даёт перечитывать и пересылать уже обработанное.
+/messenger/v2 → новые сообщения /messenger/v3 (входящие гостей и исходящие
+ответы менеджера из Авито; системные уведомления пропускаем) →
+adapters.avito_message() → POST /webhook/chat. Дубликаты отсекает CRM по
+provider_message_id; state-файл здесь лишь не даёт перечитывать и пересылать
+уже обработанное.
 
 Исходящие: CRM складывает ответы менеджеров в таблицу outbox (server.py),
 этот процесс каждый цикл отправляет их через POST /messenger/v1 .../messages
@@ -35,6 +37,7 @@ POST /webhook/chat. Дубликаты отсекает CRM по provider_messag
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import random
@@ -94,7 +97,8 @@ def http_json(req, tries=3):
                 delay *= 4
                 continue
             raise ApiFail("HTTP %s от %s: %s" % (e.code, req.full_url, body))
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (OSError, http.client.HTTPException) as e:
+            # URLError/TimeoutError/ConnectionError — OSError; RemoteDisconnected — HTTPException
             if attempt < tries - 1:
                 time.sleep(delay + random.uniform(0, 1))
                 delay *= 4
@@ -243,12 +247,6 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
-def is_incoming(msg, uid):
-    if msg.get("direction"):
-        return msg["direction"] == "in"
-    return msg.get("author_id") != uid  # [CHECK] direction может отсутствовать
-
-
 def push(envelope):
     """Конверт → CRM. Возвращает ответ CRM; сбой — ApiFail, чат докрутится в следующем цикле."""
     return adapters.push_chat(envelope)
@@ -273,7 +271,7 @@ def sync_chat(state, uid, chat, since_ts, import_mode=False):
         mid = str(m.get("id") or "")
         if not mid or mid in seen or (m.get("created") or 0) <= floor:
             continue
-        if m.get("type") == "system" or not is_incoming(m, uid):  # [FACT] type/direction есть в v3
+        if m.get("type") == "system":  # [FACT] type есть в v3; system — уведомления Авито, не переписка
             entry["ids"] = (entry["ids"] + [mid])[-200:]
             entry["last_ts"] = max(entry["last_ts"], m.get("created") or 0)
             continue
@@ -283,8 +281,9 @@ def sync_chat(state, uid, chat, since_ts, import_mode=False):
         except Exception as e:
             log("chat=%s msg=%s: CRM не приняла (%s) — повторю в следующем цикле" % (chat_id, mid, e))
             break
-        log("chat=%s msg=%s → deal=%s%s" % (chat_id, mid, res.get("deal_id"),
-                                            " (дубль)" if res.get("duplicate") else ""))
+        log("chat=%s msg=%s %s → deal=%s%s" % (chat_id, mid, envelope.get("direction") or "in",
+                                               res.get("deal_id"),
+                                               " (дубль)" if res.get("duplicate") else ""))
         entry["ids"] = (entry["ids"] + [mid])[-200:]
         entry["last_ts"] = max(entry["last_ts"], m.get("created") or 0)
         pushed += 1

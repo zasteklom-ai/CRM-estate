@@ -28,8 +28,8 @@ python3 server.py                      # http://localhost:8080  (CRM_PORT=9000 p
 ## Тесты
 
 ```bash
-python3 selftest.py     # 80 проверок API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка
-node ui_smoke.mjs       # 49 проверок интерфейса в jsdom против живого сервера (нужен npm i jsdom)
+python3 selftest.py     # 107 проверок API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка, задачи
+node ui_smoke.mjs       # 58 проверок интерфейса в jsdom против живого сервера (нужен npm i jsdom)
 ```
 
 ## Карта кода
@@ -39,7 +39,7 @@ node ui_smoke.mjs       # 49 проверок интерфейса в jsdom пр
 | `server.py` | схема БД, роуты API, права, логика «входящее → клиент + сделка», вебхуки, админ-эндпоинты |
 | `web/index.html` | каркас страницы |
 | `web/style.css` | интерфейс в духе amoCRM (канбан, карточка, лента чатов, админка) |
-| `web/app.js` | SPA: сделки-канбан, чаты, клиенты, звонки, дашборд, админка, матрица прав |
+| `web/app.js` | SPA: сделки-канбан, чаты, задачи, клиенты, звонки, дашборд, админка, матрица прав |
 | `integrations/adapters.py` | нормализаторы payload'ов площадок/телефонии в формат CRM + outbound-заглушки |
 | `integrations/site_offers.py` | разбор каталога коттеджей с сайта (HTML → offers) + deep-link'и WA/TG/MAX |
 | `selftest.py`, `ui_smoke.mjs` | тесты |
@@ -50,12 +50,15 @@ node ui_smoke.mjs       # 49 проверок интерфейса в jsdom пр
 sources(id, code, name, kind[chat|telephony], api_state, enabled, position, manager_id, note)
 clients(id, name, phone, phone_norm, source_id, budget, people, km, criteria[], directions[],
         comment, external_ref, owner_id, created, updated)
-deals(id, title, client_id, stage_id, source_id, owner_id, price, created, updated, last_in)
+deals(id, title, client_id, stage_id, source_id, owner_id, price, listing_url,
+      created, updated, last_in)
 stages(id, name, sort, prob, color, outcome[win|lose|null])
 messages(id, deal_id, chat_key, source_id, dir[in|out], author, text, created, unread)
 offers(id, name, url, direction, capacity, amenities, price_text, active, position)
                                           -- каталог предложений с сайта для подборки в чат (демо-сид, в проде — синхронизация с сайтом)
 calls(id, deal_id, client_id, phone, dir, status, dur, manager_id, recording, note, created)
+tasks(id, deal_id, client_id, user_id, assignee_id, due_at, comment, done, done_at, created)
+                                          -- задачи в сделках: срок (дата+время) + комментарий, исполнитель
 users(id, login, name, phone, role, perms[json], active, salt, hash)   -- pbkdf2-sha256
 activity(id, ts, user_id, action, entity, entity_id, data)             -- аудит
 settings(key, value)  -- webhook_token, assign_rule, one_open_deal_per_client, telephony, company_name
@@ -116,6 +119,23 @@ POST /api/deals/<id>/offers          # { "offer_ids": [1, 3], "messenger": "what
 POST /api/admin/offers/sync          # { "url": "https://…/realty" } -> { ok, url, added, updated, total }
 ```
 
+## Задачи в сделках
+
+В карточке сделки (вкладка «Задачи») и в окне чата с клиентом можно поставить задачу на дату и
+время с комментарием (например, «перезвонить завтра в 10:00»). Исполнитель по умолчанию —
+ответственный по сделке. Открытые задачи видны в карточке клиента и над перепиской в чате;
+пункт меню «Задачи» открывает общий список, сгруппированный по сроку от ближайших к дальним
+(просрочено / сегодня / завтра / по дням). Задачу можно отметить выполненной (и вернуть в работу)
+из любого из этих мест. Права: постановка и закрытие — `edit_clients`, менеджер — только в своих
+сделках (или где он исполнитель/автор), `view_all_deals` — все задачи.
+
+```http
+GET   /api/tasks                     # задачи по сроку (due_at ASC), менеджеру — только его
+POST  /api/deals/<id>/tasks          # { "due_at": "2026-12-10T15:00", "comment": "Перезвонить" }
+                                     # -> 201 { ok, task_id }
+PATCH /api/tasks/<id>                # { "done": true } | { "due_at": …, "comment": …, "assignee_id": … }
+```
+
 ## Контракт входящих вебхуков
 
 ```http
@@ -125,6 +145,14 @@ X-Webhook-Token: <из Админка → Настройки>
   "from": { "name": "Елена", "phone": "+7 926 555-11-22" },
   "text": "Ищем дом с бассейном на свадьбу, 60 человек, юг, до 40 км" }
 ```
+
+Необязательные поля: `direction` — `"in"` (по умолчанию) или `"out"` для исходящего ответа
+менеджера, пришедшего с площадки (у такого сообщения `unread` не растёт и `last_in` сделки
+не сдвигается); `author` — автор сообщения (по умолчанию — имя из `from`, для `out` — «Менеджер»);
+`listing_url` — ссылка на объявление площадки, по которому обратился клиент (только http/https,
+до 500 символов). При создании сделки ссылка сохраняется в `deals.listing_url` и показывается
+в карточке; у существующей сделки пустое поле подставляется, заполненное — не затирается.
+Адаптер Авито берёт её из `context.value.url` чата (см. `integrations/adapters.py`).
 
 ```http
 POST /webhook/call
@@ -177,7 +205,9 @@ python integrations/avito_sync.py                      # рабочий цикл
 (state-файл `integrations/.avito_sync_state.json`). `--import-recent N` забирает всё окно
 в N часов независимо от state: повторы отсекаются seen-ids и `UNIQUE(source_id,
 provider_message_id)` в CRM, поэтому импорт можно перезапускать с любой глубиной.
-Системные уведомления Авито (`type=system`) в CRM не передаются.
+Системные уведомления Авито (`type=system`) в CRM не передаются. Передаются обе стороны
+переписки: входящие гостя и исходящие ответы менеджера, отправленные прямо из Авито
+(`direction=out`, автор «Менеджер»).
 
 **Ответы гостю из CRM.** Ответ менеджера в сделке с источником «Авито» встаёт в очередь
 (таблица `outbox`, статус «⏳ в очереди» в ленте); процесс синка каждый цикл отправляет

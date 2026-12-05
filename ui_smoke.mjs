@@ -51,7 +51,7 @@ chk('вход и загрузка воронки', !!w.document.querySelector('.
   (w.document.querySelectorAll('.kcol') || []).length + ' колонок');
 chk('карточки сделок отрисованы', w.document.querySelectorAll('.deal').length >= 6,
   w.document.querySelectorAll('.deal').length + ' карточек');
-chk('меню на месте', w.document.querySelectorAll('.rail-item').length === 6,
+chk('меню на месте', w.document.querySelectorAll('.rail-item').length === 7,
   [...w.document.querySelectorAll('.rail-item')].map((x) => x.textContent.trim().split('\n')[0]).join(' / '));
 
 /* ---------------- deal card ---------------- */
@@ -63,7 +63,7 @@ firstDeal.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
 await sleep(900);
 chk('карточка открылась', !!w.document.querySelector('.drawer'),
   w.document.querySelector('.drawer-head h2')?.textContent);
-const needFields = ['clName', 'clPhone', 'clSource', 'clBudget', 'clPeople', 'clKm', 'clComment', 'cdStage', 'cdOwner', 'cdPrice'];
+const needFields = ['clName', 'clPhone', 'clSource', 'clBudget', 'clPeople', 'clKm', 'clComment', 'cdStage', 'cdOwner', 'cdPrice', 'cdListing'];
 chk('все поля ТЗ в карточке', needFields.every((id) => !!w.document.getElementById(id)),
   needFields.filter((id) => !w.document.getElementById(id)).join(',') || 'ok');
 const chipBoxes = w.document.querySelectorAll('.drawer .chips');
@@ -81,6 +81,29 @@ const chkSaved = await (await fetch(BASE + '/api/deals/' + dealId, { headers: { 
 chk('бюджет и чип сохранены на сервере', chkSaved.deal.budget === 310000 && chkSaved.deal.criteria.length >= 1,
   JSON.stringify({ budget: chkSaved.deal.budget, criteria: chkSaved.deal.criteria }));
 
+/* ---------------- listing link (avito) ---------------- */
+// доска после saveCard перерендерилась — карточки ищем заново, старые узлы отсоединены;
+// среди авито-сделок могут быть без ссылки (созданы selftest'ом) — перебираем до первой со ссылкой
+const avitoSel = () => [...w.document.querySelectorAll('.deal')].filter((el) => el.textContent.includes('Авито'));
+chk('авито-сделка есть на доске', avitoSel().length > 0);
+let avitoLink = '', avitoField = false;
+for (let i = 0; i < avitoSel().length; i++) {
+  const card = avitoSel()[i];
+  if (!card) break;
+  card.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  await sleep(900);
+  const a = w.document.querySelector('.drawer-head a[href^="https://www.avito.ru"]');
+  if (a) {
+    avitoLink = a.getAttribute('href');
+    avitoField = ((w.document.getElementById('cdListing') || {}).value || '').startsWith('https://www.avito.ru');
+    break;
+  }
+}
+chk('ссылка на объявление в шапке карточки', !!avitoLink, avitoLink.slice(0, 60));
+chk('поле ссылки заполнено в карточке', avitoField);
+const backDeal = [...w.document.querySelectorAll('.deal')].find((el) => !el.textContent.includes('Авито'));
+if (backDeal) { backDeal.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); await sleep(900); }
+
 /* ---------------- tabs ---------------- */
 for (const [t, label] of [['chat', 'чат'], ['calls', 'звонки'], ['hist', 'история'], ['card', 'карточка']]) {
   await click(w, `[data-act="cardTab"][data-t="${t}"]`, 400);
@@ -94,6 +117,32 @@ w.document.getElementById('chatReply').value = 'Проверка интерфе�
 await click(w, '[data-act="sendReply"]', 900);
 chk('ответ отправлен из карточки', !errors.length && w.document.querySelectorAll('.msg').length > 0,
   w.document.querySelectorAll('.msg').length + ' сообщений');
+
+/* ---------------- задачи ---------------- */
+await click(w, '[data-act="cardTab"][data-t="tasks"]', 500);
+chk('вкладка «задачи» в карточке', !!w.document.getElementById('taskDue') && !!w.document.getElementById('taskComment'));
+w.document.getElementById('taskDue').value = '2030-01-15T12:30';
+w.document.getElementById('taskComment').value = 'Позвонить по UI-тесту';
+await click(w, '[data-act="taskAdd"]', 1200);
+chk('задача появилась в карточке',
+  ((w.document.querySelector('.drawer-body') || {}).textContent || '').includes('Позвонить по UI-тесту'),
+  ((w.document.querySelector('.task-row') || {}).textContent || '').replace(/\s+/g, ' ').slice(0, 60));
+await click(w, '[data-act="nav"][data-v="chats"]', 1800);
+const tThread = [...w.document.querySelectorAll('.thread')].find((el) => el.dataset.id === String(dealId));
+if (tThread) { tThread.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); await sleep(1500); }
+chk('задача видна в чате с клиентом',
+  ((w.document.querySelector('.chat-tasks') || {}).textContent || '').includes('Позвонить по UI-тесту'));
+await click(w, '[data-act="nav"][data-v="tasks"]', 1500);
+const tasksPageTxt = () => ((w.document.querySelector('.page') || {}).textContent || '');
+chk('задача видна на странице задач', tasksPageTxt().includes('Позвонить по UI-тесту'));
+const openDues = [...w.document.querySelectorAll('tr[data-due]:not(.task-done)')].map((r) => Number(r.dataset.due));
+chk('задачи отсортированы от скорых к дальним',
+  openDues.length >= 1 && openDues.every((v, i) => !i || openDues[i - 1] <= v), openDues.slice(0, 5).join(','));
+const tRow = [...w.document.querySelectorAll('tr[data-due]')].find((r) => r.textContent.includes('Позвонить по UI-тесту'));
+const doneBtn = tRow && tRow.querySelector('[data-act="taskDone"]');
+if (doneBtn) { doneBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true })); await sleep(1200); }
+const tRowAfter = [...w.document.querySelectorAll('tr[data-due]')].find((r) => r.textContent.includes('Позвонить по UI-тесту'));
+chk('задача отмечена выполненной со страницы задач', !!tRowAfter && tRowAfter.classList.contains('task-done'));
 
 /* ---------------- views ---------------- */
 for (const v of ['chats', 'clients', 'calls', 'dash', 'admin']) {

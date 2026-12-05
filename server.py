@@ -85,6 +85,7 @@ CREATE INDEX IF NOT EXISTS ix_clients_phone ON clients(phone_norm);
 CREATE TABLE IF NOT EXISTS deals(
   id INTEGER PRIMARY KEY, title TEXT, client_id INTEGER, stage_id INTEGER NOT NULL,
   source_id INTEGER, owner_id INTEGER, price INTEGER DEFAULT 0,
+  listing_url TEXT DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
   created INTEGER NOT NULL, updated INTEGER NOT NULL, last_in INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_deals_stage ON deals(stage_id);
 CREATE TABLE IF NOT EXISTS messages(
@@ -103,6 +104,13 @@ CREATE TABLE IF NOT EXISTS calls(
   dir TEXT NOT NULL, status TEXT DEFAULT 'answered', dur INTEGER DEFAULT 0,
   manager_id INTEGER, recording TEXT DEFAULT '', note TEXT DEFAULT '',
   created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY, deal_id INTEGER NOT NULL, client_id INTEGER,
+  user_id INTEGER, assignee_id INTEGER, due_at INTEGER NOT NULL,
+  comment TEXT DEFAULT '', done INTEGER NOT NULL DEFAULT 0, done_at INTEGER,
+  created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_tasks_due ON tasks(due_at);
+CREATE INDEX IF NOT EXISTS ix_tasks_deal ON tasks(deal_id);
 CREATE TABLE IF NOT EXISTS offers(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
   direction TEXT DEFAULT '', capacity INTEGER DEFAULT 0,
@@ -363,10 +371,12 @@ def seed_demo():
                    json.dumps(crit, ensure_ascii=False), json.dumps(dirs, ensure_ascii=False),
                    comment, managers[idx % 3]["id"], ts, ts))
         owner = managers[idx % 3]
-        did = run("INSERT INTO deals(title,client_id,stage_id,source_id,owner_id,price,created,updated,last_in)"
-                  " VALUES(?,?,?,?,?,?,?,?,?)",
+        listing_url = ("https://www.avito.ru/moskva/doma/usadba_demo_%d" % (8100000000 + ci)
+                       if code == "avito" else "")
+        did = run("INSERT INTO deals(title,client_id,stage_id,source_id,owner_id,price,listing_url,created,updated,last_in)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?)",
                   ("Бронирование площадки · " + src["name"], cid, stages[si]["id"], src["id"],
-                   owner["id"], budget, ts, ts, ts))
+                   owner["id"], budget, listing_url, ts, ts, ts))
         msgs = CHAT_SEED.get(name)
         if msgs:
             for j, (d, who, text) in enumerate(msgs):
@@ -409,7 +419,7 @@ def pick_owner(source_row=None):
         return None
     def load(u):
         return scalar("SELECT COUNT(*) FROM deals d JOIN stages s ON s.id=d.stage_id "
-                      "WHERE d.owner_id=? AND s.outcome IS NULL", (u["id"],)) or 0
+                      "WHERE d.owner_id=? AND d.archived=0 AND s.outcome IS NULL", (u["id"],)) or 0
     return min(pool, key=load)["id"]
 
 
@@ -441,7 +451,58 @@ def open_deal_for(c, client_id):
                   "WHERE d.client_id=? AND s.outcome IS NULL ORDER BY d.id DESC", (client_id,))
 
 
-def ensure_deal(c, client, source, title=None):
+def clean_listing_url(v):
+    """Ссылка на объявление площадки — внешние данные: только http(s), с лимитом длины."""
+    v = (v or "").strip()
+    if not v:
+        return ""
+    if len(v) > 500:
+        raise ApiError("listing_url длиннее 500 символов", 413)
+    if not re.match(r"^https?://", v, re.I):
+        raise ApiError("listing_url должен начинаться с http:// или https://", 400)
+    return v
+
+
+def bulk_ids(raw):
+    """Список id для массовых действий: непустой, до 200 штук, только числа."""
+    if not isinstance(raw, list) or not raw:
+        raise ApiError("нужен непустой список ids", 400)
+    if len(raw) > 200:
+        raise ApiError("за один раз можно обработать не больше 200 записей", 400)
+    ids = []
+    for x in raw:
+        if isinstance(x, bool):
+            raise ApiError("ids должен содержать числа", 400)
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            raise ApiError("ids должен содержать числа", 400)
+    return sorted(set(ids))
+
+
+def parse_due(v):
+    """Срок задачи: unix-ts или строка 'YYYY-MM-DD[THH:MM]' (datetime-local из формы)."""
+    if v in (None, ""):
+        raise ApiError("укажите дату и время задачи", 400)
+    if isinstance(v, (int, float)):
+        ts = int(v)
+    else:
+        s = str(v).strip().replace("T", " ")
+        ts = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                ts = int(time.mktime(time.strptime(s, fmt)))
+                break
+            except ValueError:
+                pass
+        if ts is None:
+            raise ApiError("дата задачи не распознана — нужен формат ГГГГ-ММ-ДД ЧЧ:ММ", 400)
+    if ts < 946684800 or ts > 4102444800:  # 2000-01-01 .. 2100-01-01
+        raise ApiError("дата задачи вне разумного диапазона (2000–2100)", 400)
+    return ts
+
+
+def ensure_deal(c, client, source, title=None, listing_url=""):
     """Создаёт сделку по входящему обращению, если политика этого требует."""
     if setting("one_open_deal_per_client", "1") == "1":
         d = open_deal_for(c, client["id"])
@@ -450,11 +511,12 @@ def ensure_deal(c, client, source, title=None):
     first = onerow("SELECT * FROM stages ORDER BY sort LIMIT 1")
     owner = pick_owner(source)
     ts = now()
-    did = c.execute("INSERT INTO deals(title,client_id,stage_id,source_id,owner_id,price,created,updated,last_in)"
-                    " VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",
+    did = c.execute("INSERT INTO deals(title,client_id,stage_id,source_id,owner_id,price,listing_url,"
+                    "created,updated,last_in)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
                     (title or ("Новое обращение · " + (source["name"] if source else "—")),
                      client["id"], first["id"], source["id"] if source else None, owner,
-                     client["budget"] or 0, ts, ts, ts)).fetchone()[0]
+                     client["budget"] or 0, listing_url, ts, ts, ts)).fetchone()[0]
     if owner:
         c.execute("UPDATE clients SET owner_id=?, updated=? WHERE id=? AND (owner_id IS NULL OR owner_id=?)",
                   (owner, ts, client["id"], None))
@@ -476,12 +538,16 @@ def _dup_response(src, pmid):
 
 
 def inbound_message(source_code, chat_key, text, author="Гость", phone=None,
-                    client_name=None, user_id=None, external_ref="", provider_message_id=None):
+                    client_name=None, user_id=None, external_ref="", provider_message_id=None,
+                    direction="in", listing_url=""):
+    if direction not in ("in", "out"):
+        raise ApiError("direction может быть только 'in' или 'out'", 400)
     src = enabled_source(source_code)
     if not src:
         raise ApiError("источник '%s' не найден — добавьте его в Админка → Источники" % source_code, 400)
     if not src["enabled"]:
         raise ApiError("источник '%s' отключён" % src["name"], 409)
+    listing_url = clean_listing_url(listing_url)
     pmid = (provider_message_id or "").strip() or None
     if pmid and len(pmid) > 128:
         raise ApiError("provider_message_id длиннее 128 символов", 413)
@@ -501,12 +567,22 @@ def inbound_message(source_code, chat_key, text, author="Гость", phone=None
         if not client["phone_norm"] and phone and norm_phone(phone):
             c.execute("UPDATE clients SET phone=?, phone_norm=?, updated=? WHERE id=?",
                       (pretty_phone(norm_phone(phone)), norm_phone(phone), now(), client["id"]))
-    deal, deal_new = ensure_deal(c, client, src)
+    deal, deal_new = ensure_deal(c, client, src, listing_url=listing_url)
+    if not deal_new and listing_url and not (deal.get("listing_url") or ""):
+        # сделка уже была (например, создана звонком) — подставляем объявление, не затирая заполненное
+        c.execute("UPDATE deals SET listing_url=? WHERE id=?", (listing_url, deal["id"]))
+        deal["listing_url"] = listing_url
+    unarchived = False
+    if direction == "in" and deal.get("archived"):
+        # новое входящее возвращает диалог из архива в работу
+        c.execute("UPDATE deals SET archived=0 WHERE id=?", (deal["id"],))
+        deal["archived"] = 0
+        unarchived = True
     try:
         mid = c.execute("INSERT INTO messages(deal_id,chat_key,source_id,dir,author,text,"
-                        "provider_message_id,created,unread) VALUES(?,?,?,?,?,?,?,?,1) RETURNING id",
-                        (deal["id"], chat_key or ("auto-%d" % deal["id"]), src["id"], "in",
-                         author, text, pmid, now())).fetchone()[0]
+                        "provider_message_id,created,unread) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",
+                        (deal["id"], chat_key or ("auto-%d" % deal["id"]), src["id"], direction,
+                         author, text, pmid, now(), 1 if direction == "in" else 0)).fetchone()[0]
     except sqlite3.IntegrityError:
         # гонка двух одинаковых вебхуков: сработал UNIQUE(source_id, provider_message_id)
         c.rollback()
@@ -515,11 +591,15 @@ def inbound_message(source_code, chat_key, text, author="Гость", phone=None
         if dup:
             return dup
         raise
-    c.execute("UPDATE deals SET last_in=?, updated=? WHERE id=?", (now(), now(), deal["id"]))
+    if direction == "in":
+        c.execute("UPDATE deals SET last_in=?, updated=? WHERE id=?", (now(), now(), deal["id"]))
+    else:
+        c.execute("UPDATE deals SET updated=? WHERE id=?", (now(), deal["id"]))
     c.commit()
     c.close()
     log(user_id, "inbound_message", "deal", deal["id"],
-        {"source": src["code"], "client_new": client_new, "deal_new": deal_new})
+        {"source": src["code"], "client_new": client_new, "deal_new": deal_new,
+         "unarchived": unarchived})
     return {"message_id": mid, "deal_id": deal["id"], "deal_new": deal_new,
             "client_id": client["id"], "client_new": client_new,
             "source": {"id": src["id"], "code": src["code"], "name": src["name"]},
@@ -619,7 +699,7 @@ def decorate_deal(c, d):
 
 DEAL_SQL = """
 SELECT d.id, d.title, d.client_id, d.stage_id, d.source_id, d.owner_id, d.price,
-       d.created, d.updated, d.last_in,
+       d.created, d.updated, d.last_in, d.listing_url, d.archived,
        s.name stage_name, s.sort stage_sort, s.color stage_color, s.outcome stage_outcome,
        c.name client_name, c.phone client_phone, c.phone_norm, c.budget, c.people, c.km,
        c.criteria, c.directions, c.comment, c.source_id client_source_id, c.external_ref,
@@ -638,12 +718,28 @@ LEFT JOIN users u ON u.id=d.owner_id
 """
 
 
+TASK_SQL = """
+SELECT t.id, t.deal_id, t.client_id, t.user_id, t.assignee_id, t.due_at, t.comment,
+       t.done, t.done_at, t.created,
+       d.title deal_title, d.owner_id deal_owner_id,
+       c.name client_name, c.phone_norm,
+       s.name stage_name, s.color stage_color,
+       u.name assignee_name, cr.name creator_name
+FROM tasks t
+JOIN deals d ON d.id=t.deal_id
+LEFT JOIN clients c ON c.id=d.client_id
+LEFT JOIN stages s ON s.id=d.stage_id
+LEFT JOIN users u ON u.id=t.assignee_id
+LEFT JOIN users cr ON cr.id=t.user_id
+"""
+
+
 def visible_deals(user, where="", args=(), order="d.last_in DESC"):
-    parts, a = [], list(args)
+    parts, a = [], []
     if "view_all_deals" not in perms_of(user):
         parts.append("d.owner_id=?"); a.append(user["id"])
     if where:
-        parts.append(where)
+        parts.append(where); a += list(args)
     sql = DEAL_SQL + (" WHERE " + " AND ".join(parts) if parts else "") + " ORDER BY " + order
     rows = allrows(sql, a)
     for r in rows:
@@ -704,14 +800,17 @@ class H(BaseHTTPRequestHandler):
         if method in ("GET", "HEAD") and not path.startswith("/api/") and not path.startswith("/webhook/") and path != "/healthz":
             return self.serve_static(path)
         body = None
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.json({"error": "некорректный Content-Length"}, 400)
         if method in ("GET", "HEAD") and length:
             self.rfile.read(length)
         if length:
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             except Exception:
-                raise ApiError("тело запроса не JSON", 400)
+                return self.json({"error": "тело запроса не JSON"}, 400)
         self.body = body or {}
         for m, rx, name in ROUTES:
             if m != method:
@@ -827,6 +926,7 @@ class H(BaseHTTPRequestHandler):
     def h_deals(self):
         u = self.user()
         where, args = [], []
+        where.append("d.archived=?"); args.append(1 if self.qdict.get("archived") == "1" else 0)
         if self.qdict.get("stage"):
             where.append("d.stage_id=?"); args.append(self.qdict["stage"])
         if self.qdict.get("source"):
@@ -847,7 +947,9 @@ class H(BaseHTTPRequestHandler):
     @route("GET", "/api/chats")
     def h_chats(self):
         u = self.user()
-        deals = visible_deals(u, order="(SELECT COUNT(*) FROM messages m WHERE m.deal_id=d.id AND m.unread=1) DESC, d.last_in DESC")
+        deals = visible_deals(u, "d.archived=?",
+                              (1 if self.qdict.get("archived") == "1" else 0,),
+                              order="(SELECT COUNT(*) FROM messages m WHERE m.deal_id=d.id AND m.unread=1) DESC, d.last_in DESC")
         self.json({"threads": [{
             "deal_id": d["id"], "client_id": d["client_id"], "client_name": d["client_name"],
             "phone": d["phone_pretty"], "source_name": d["source_name"], "source_code": d["source_code"],
@@ -871,11 +973,12 @@ class H(BaseHTTPRequestHandler):
                        "LEFT JOIN sources s ON s.id=m.source_id WHERE m.deal_id=? ORDER BY m.id", (d["id"],))
         calls = allrows("SELECT k.*, u.name manager_name FROM calls k LEFT JOIN users u ON u.id=k.manager_id "
                         "WHERE k.deal_id=? ORDER BY k.id DESC", (d["id"],))
+        tasks = allrows(TASK_SQL + " WHERE t.deal_id=? ORDER BY t.done, t.due_at, t.id", (d["id"],))
         had_unread = d["unread"]
         run("UPDATE messages SET unread=0 WHERE deal_id=? AND unread=1", (d["id"],))
         d["unread_read_now"] = had_unread
         d["unread"] = 0
-        self.json({"deal": d, "messages": msgs, "calls": calls,
+        self.json({"deal": d, "messages": msgs, "calls": calls, "tasks": tasks,
                    "stages": allrows("SELECT * FROM stages ORDER BY sort"),
                    "sources": allrows("SELECT * FROM sources WHERE enabled=1 ORDER BY position"),
                    "users": [public_user(x) for x in allrows("SELECT * FROM users WHERE active=1 ORDER BY name")]})
@@ -929,7 +1032,7 @@ class H(BaseHTTPRequestHandler):
     @route("GET", "/api/stats")
     def h_stats(self):
         u = self.user()
-        deals = visible_deals(u)
+        deals = visible_deals(u, "d.archived=0")
         stages = allrows("SELECT * FROM stages ORDER BY sort")
         by_stage = {s["id"]: 0 for s in stages}
         by_stage_value = {s["id"]: 0 for s in stages}
@@ -1021,6 +1124,8 @@ class H(BaseHTTPRequestHandler):
             fields.append("price=?"); args.append(int(b["price"] or 0))
         if "title" in b:
             fields.append("title=?"); args.append(b["title"])
+        if "listing_url" in b:
+            fields.append("listing_url=?"); args.append(clean_listing_url(b["listing_url"]))
         if not fields:
             raise ApiError("нечего обновлять", 400)
         fields.append("updated=?"); args.append(now()); args.append(did)
@@ -1033,6 +1138,7 @@ class H(BaseHTTPRequestHandler):
         u = self.need("delete_records")
         did = int(self.params["i"])
         run("DELETE FROM messages WHERE deal_id=?", (did,))
+        run("DELETE FROM tasks WHERE deal_id=?", (did,))
         run("UPDATE calls SET deal_id=NULL WHERE deal_id=?", (did,))
         run("DELETE FROM deals WHERE id=?", (did,))
         log(u["id"], "deal_delete", "deal", did)
@@ -1233,6 +1339,85 @@ class H(BaseHTTPRequestHandler):
             run("UPDATE deals SET updated=? WHERE id=?", (now(), b["deal_id"]))
         log(u["id"], "call_log", "call", cid, b)
         self.json({"ok": True, "call_id": cid}, 201)
+
+    # ---------- tasks (задачи в сделках)
+    @route("GET", "/api/tasks")
+    def h_tasks(self):
+        u = self.user()
+        parts, args = [], []
+        if "view_all_deals" not in perms_of(u):
+            parts.append("(d.owner_id=? OR t.assignee_id=? OR t.user_id=?)")
+            args += [u["id"], u["id"], u["id"]]
+        if self.qdict.get("deal"):
+            parts.append("t.deal_id=?"); args.append(int(self.qdict["deal"]))
+        where = (" WHERE " + " AND ".join(parts)) if parts else ""
+        rows = allrows(TASK_SQL + where + " ORDER BY t.done, t.due_at, t.id LIMIT 500", args)
+        self.json({"tasks": rows, "server_time": now()})
+
+    @route("POST", "/api/deals/(?P<i>[0-9]+)/tasks")
+    def h_task_add(self):
+        u = self.need("edit_clients")
+        did = int(self.params["i"])
+        d = onerow("SELECT * FROM deals WHERE id=?", (did,))
+        if not d:
+            raise ApiError("сделка не найдена", 404)
+        if "view_all_deals" not in perms_of(u) and d["owner_id"] != u["id"]:
+            raise ApiError("не ваша сделка", 403)
+        b = self.body
+        due = parse_due(b.get("due_at"))
+        comment = (b.get("comment") or "").strip()
+        if not comment:
+            raise ApiError("добавьте комментарий к задаче — что нужно сделать", 400)
+        if len(comment) > 500:
+            raise ApiError("комментарий длиннее 500 символов", 413)
+        assignee = d["owner_id"] or u["id"]
+        if b.get("assignee_id"):
+            a = onerow("SELECT id FROM users WHERE id=? AND active=1", (int(b["assignee_id"]),))
+            if not a:
+                raise ApiError("исполнитель не найден или отключён", 400)
+            assignee = a["id"]
+        tid = run("INSERT INTO tasks(deal_id,client_id,user_id,assignee_id,due_at,comment,created)"
+                  " VALUES(?,?,?,?,?,?,?)",
+                  (did, d["client_id"], u["id"], assignee, due, comment, now()))
+        log(u["id"], "task_add", "deal", did, {"task_id": tid, "due_at": due})
+        self.json({"ok": True, "task_id": tid}, 201)
+
+    @route("PATCH", "/api/tasks/(?P<i>[0-9]+)")
+    def h_task_patch(self):
+        u = self.need("edit_clients")
+        tid = int(self.params["i"])
+        t = onerow(TASK_SQL + " WHERE t.id=?", (tid,))
+        if not t:
+            raise ApiError("задача не найдена", 404)
+        if ("view_all_deals" not in perms_of(u) and t["deal_owner_id"] != u["id"]
+                and t["assignee_id"] != u["id"] and t["user_id"] != u["id"]):
+            raise ApiError("не ваша задача", 403)
+        b = self.body
+        fields, args = [], []
+        if "done" in b:
+            fields.append("done=?"); args.append(1 if b["done"] else 0)
+            fields.append("done_at=?"); args.append(now() if b["done"] else None)
+        if "comment" in b:
+            cm = (b["comment"] or "").strip()
+            if not cm:
+                raise ApiError("пустой комментарий задачи", 400)
+            if len(cm) > 500:
+                raise ApiError("комментарий длиннее 500 символов", 413)
+            fields.append("comment=?"); args.append(cm)
+        if "due_at" in b:
+            fields.append("due_at=?"); args.append(parse_due(b["due_at"]))
+        if "assignee_id" in b:
+            a = onerow("SELECT id FROM users WHERE id=? AND active=1", (int(b["assignee_id"]),))
+            if not a:
+                raise ApiError("исполнитель не найден или отключён", 400)
+            fields.append("assignee_id=?"); args.append(a["id"])
+        if not fields:
+            raise ApiError("нечего обновлять", 400)
+        args.append(tid)
+        run("UPDATE tasks SET " + ",".join(fields) + " WHERE id=?", args)
+        log(u["id"], "task_update", "task", tid,
+            {k: b[k] for k in ("done", "due_at", "assignee_id") if k in b})
+        self.json({"ok": True, "task": onerow(TASK_SQL + " WHERE t.id=?", (tid,))})
 
     # ---------- admin: sources
     @route("GET", "/api/admin/sources")
@@ -1452,14 +1637,18 @@ class H(BaseHTTPRequestHandler):
         self.webhook_token_ok()
         b = self.body
         frm = b.get("from") if isinstance(b.get("from"), dict) else {}
+        direction = str(b.get("direction") or b.get("dir") or "in").lower()
         res = inbound_message(b.get("platform") or b.get("source") or b.get("channel"),
                               b.get("chat_id") or b.get("chat_key") or b.get("thread_id"),
                               b.get("text") or b.get("message") or "",
-                              author=frm.get("name") or b.get("author") or "Гость",
+                              author=b.get("author") or frm.get("name")
+                              or ("Менеджер" if direction == "out" else "Гость"),
                               phone=b.get("phone") or frm.get("phone"),
                               client_name=b.get("client_name") or frm.get("name"),
                               external_ref=b.get("external_ref") or "",
-                              provider_message_id=b.get("provider_message_id"))
+                              provider_message_id=b.get("provider_message_id"),
+                              direction=direction,
+                              listing_url=b.get("listing_url") or "")
         self.json(res, 201)
 
     @route("POST", "/webhook/call")
@@ -1551,10 +1740,28 @@ def ensure_outbox():
         " last_error TEXT DEFAULT '', created INTEGER NOT NULL, sent_at INTEGER)")
 
 
+def ensure_listing_url():
+    """deals.listing_url — ссылка на объявление площадки, по которому обратился клиент."""
+    try:
+        run("ALTER TABLE deals ADD COLUMN listing_url TEXT DEFAULT ''")
+    except Exception:
+        pass
+
+
+def ensure_archived():
+    """deals.archived — мягкое скрытие сделки из воронки/чатов для старых баз."""
+    try:
+        run("ALTER TABLE deals ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     seed()
     ensure_provider_msg_id()
     ensure_outbox()
+    ensure_listing_url()
+    ensure_archived()
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     print("Усадьба·CRM готов: http://0.0.0.0:%d  (админ: admin / admin123)" % PORT, flush=True)

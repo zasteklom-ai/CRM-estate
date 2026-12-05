@@ -10,3 +10,5 @@ node_modules/
 __pycache__/
 *.pyc
 .dsh/
+crm-remote-backup-*.json
+crm-deploy.tgz

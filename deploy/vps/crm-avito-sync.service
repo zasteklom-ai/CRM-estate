@@ -1,0 +1,15 @@
+[Unit]
+Description=Avito messenger sync for Usadba CRM (polling in/out + outbox delivery)
+After=network-online.target crm.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crm
+EnvironmentFile=/etc/crm-avito-sync.env
+ExecStart=/usr/bin/python3 integrations/avito_sync.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

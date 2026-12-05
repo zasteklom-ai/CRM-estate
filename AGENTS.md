@@ -27,8 +27,8 @@ Remove-Item crm.sqlite3* -Force                   # сброс демо-данн
 Тесты работают **против живого сервера** — сначала подними его в отдельном терминале или фоновой задаче:
 
 ```powershell
-python selftest.py     # ~80 проверок API: права, вебхуки, CRUD админки, единый чат, подборка
-node ui_smoke.mjs      # ~49 проверок UI в jsdom; нужен npm i jsdom
+python selftest.py     # ~107 проверок API: права, вебхуки, CRUD админки, единый чат, подборка, задачи
+node ui_smoke.mjs      # ~58 проверок UI в jsdom; нужен npm i jsdom
 $env:CRM_BASE = "http://127.0.0.1:9000"; python selftest.py     # если сервер на другом порту
 ```
 
@@ -43,7 +43,7 @@ $env:CRM_BASE = "http://127.0.0.1:9000"; python selftest.py     # если се�
 | `web/app.js` | SPA: канбан, карточка, лента чатов, звонки, дашборд, админка, матрица прав |
 | `web/index.html`, `web/style.css` | каркас и оформление в духе amoCRM |
 | `integrations/adapters.py` | нормализаторы payload'ов площадок/телефонии, исходящие заглушки |
-| `integrations/avito_sync.py` | синхронизация с реальным аккаунтом Авито: поллинг входящих → `/webhook/chat`, доставка ответов из `outbox` (OAuth, state) |
+| `integrations/avito_sync.py` | синхронизация с реальным аккаунтом Авито: поллинг переписки (входящие и исходящие ответы менеджера) → `/webhook/chat`, доставка ответов из `outbox` (OAuth, state) |
 | `integrations/site_offers.py` | каталог коттеджей с сайта (парсинг HTML, deep-link'и мессенджеров) |
 | `selftest.py`, `ui_smoke.mjs` | тесты API и интерфейса |
 | `README.md` | модель данных, контракт вебхуков, права, дорога в прод |

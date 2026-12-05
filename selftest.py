@@ -74,6 +74,61 @@ s, p3 = call("/webhook/chat", {"platform": "avito", "chat_id": DCHAT,
         "text": "И баня есть?"}, hdr={"X-Webhook-Token": TOKEN})
 chk("different provider_message_id accepted", s == 201 and not p3.get("duplicate")
     and p3["message_id"] != p1["message_id"] and p3["deal_id"] == p1["deal_id"], p3)
+# исходящее сообщение (ответ менеджера из Авито) — dir=out, без роста unread
+s, o1 = call("/webhook/chat", {"platform": "avito", "chat_id": DCHAT,
+        "provider_message_id": "msg-out-1-" + RUN, "direction": "out", "author": "Менеджер",
+        "from": {"name": "Гость Авито"}, "text": "Да, свободно! Бронируем?"},
+        hdr={"X-Webhook-Token": TOKEN})
+chk("outbound webhook message accepted", s == 201 and o1["deal_id"] == p1["deal_id"], o1)
+chk("outbound does not grow unread", o1["unread"] == p3["unread"], (p3["unread"], o1["unread"]))
+s, dd = call("/api/deals/%d" % p1["deal_id"], token=TOK)
+lm = dd["messages"][-1]
+chk("outbound stored as dir=out with manager author", lm["dir"] == "out" and lm["author"] == "Менеджер",
+    {k: lm.get(k) for k in ("dir", "author")})
+s, o2 = call("/webhook/chat", {"platform": "avito", "chat_id": DCHAT,
+        "provider_message_id": "msg-out-1-" + RUN, "direction": "out",
+        "from": {"name": "Гость Авито"}, "text": "Да, свободно! Бронируем?"},
+        hdr={"X-Webhook-Token": TOKEN})
+chk("outbound duplicate dropped", s == 201 and o2.get("duplicate")
+    and o2["message_id"] == o1["message_id"], o2)
+s, bad = call("/webhook/chat", {"platform": "avito", "chat_id": DCHAT, "direction": "sideways",
+        "text": "??"}, hdr={"X-Webhook-Token": TOKEN})
+chk("bad direction rejected with 400", s == 400, (s, bad))
+# ссылка на объявление Авито подтягивается в сделку и не затирается следующими сообщениями
+# (клиент со своим телефоном — иначе chat_key с цифрами RUN сольётся с клиентом dedup-блока)
+LCHAT, LURL = "avito-listing-" + RUN, "https://www.avito.ru/moskva/doma/usadba_8123456789"
+LPHONE = "+7 900 555-66-77"
+s, l1 = call("/webhook/chat", {"platform": "avito", "chat_id": LCHAT,
+        "provider_message_id": "msg-list-1-" + RUN, "from": {"name": "Гость Авито"},
+        "phone": LPHONE, "text": "Дом свободен на майские?", "listing_url": LURL},
+        hdr={"X-Webhook-Token": TOKEN})
+chk("webhook with listing_url creates deal", s == 201 and l1["deal_new"], l1)
+s, ld = call("/api/deals/%d" % l1["deal_id"], token=TOK)
+chk("listing_url saved on deal", ld["deal"].get("listing_url") == LURL, ld["deal"].get("listing_url"))
+s, l2 = call("/webhook/chat", {"platform": "avito", "chat_id": LCHAT,
+        "provider_message_id": "msg-list-2-" + RUN, "from": {"name": "Гость Авито"},
+        "phone": LPHONE, "text": "И баня есть?"}, hdr={"X-Webhook-Token": TOKEN})
+chk("next message w/o listing_url -> same deal", s == 201 and not l2["deal_new"]
+    and l2["deal_id"] == l1["deal_id"], l2)
+s, ld = call("/api/deals/%d" % l1["deal_id"], token=TOK)
+chk("listing_url kept after next message", ld["deal"].get("listing_url") == LURL,
+    ld["deal"].get("listing_url"))
+s, l3 = call("/webhook/chat", {"platform": "avito", "chat_id": LCHAT,
+        "provider_message_id": "msg-list-3-" + RUN, "from": {"name": "Гость Авито"},
+        "phone": LPHONE, "text": "А это та же усадьба?", "listing_url": "https://www.avito.ru/item/999"},
+        hdr={"X-Webhook-Token": TOKEN})
+chk("message with other listing_url accepted", s == 201 and l3["deal_id"] == l1["deal_id"], l3)
+s, ld = call("/api/deals/%d" % l1["deal_id"], token=TOK)
+chk("filled listing_url not overwritten", ld["deal"].get("listing_url") == LURL,
+    ld["deal"].get("listing_url"))
+s, bad = call("/webhook/chat", {"platform": "avito", "chat_id": LCHAT,
+        "listing_url": "javascript:alert(1)", "text": "x"}, hdr={"X-Webhook-Token": TOKEN})
+chk("bad listing_url scheme rejected with 400", s == 400, (s, bad))
+s, pu = call("/api/deals/%d" % l1["deal_id"], {"listing_url": " https://www.avito.ru/item/777 "},
+             method="PATCH", token=TOK)
+chk("manager can edit listing_url", s == 200 and pu["deal"]["listing_url"] == "https://www.avito.ru/item/777", pu)
+s, bad = call("/api/deals/%d" % l1["deal_id"], {"listing_url": "ftp://x"}, method="PATCH", token=TOK)
+chk("patch rejects bad listing_url", s == 400, (s, bad))
 # Avito не отдаёт телефон: список клиентов не должен падать на карточке без номера
 s, cl = call("/api/clients", token=TOK)
 chk("clients list ok with phoneless avito client", s == 200
@@ -90,6 +145,16 @@ chk("non-avito reply not queued", s == 201 and not rp2.get("delivery"), rp2)
 # bad token
 s, d4 = call("/webhook/chat", {"platform": "avito", "text": "hi"}, hdr={"X-Webhook-Token": "nope"})
 chk("webhook rejects bad token", s == 401, d4)
+# невалидное тело -> 400 JSON, а не обрыв соединения (граница вебхука)
+import http.client as _hc
+_hostport = B.split("://", 1)[1].split("/")[0]
+_conn = _hc.HTTPConnection(_hostport, timeout=20)
+_conn.request("POST", "/webhook/chat", body=b"\xd1\xe2\xff not json",
+              headers={"Content-Type": "application/json", "X-Webhook-Token": TOKEN})
+_r = _conn.getresponse()
+_bad = json.loads(_r.read().decode() or "{}")
+_conn.close()
+chk("malformed webhook body -> 400 JSON", _r.status == 400 and "error" in _bad, (_r.status, _bad))
 
 # --- webhook: call from IP telephony
 s, d5 = call("/webhook/call", {"event": "call_answered", "phone": "+7 925 000-11-22", "duration_sec": 190,
@@ -257,6 +322,52 @@ s, f11 = call("/api/admin/offers/sync", {"url": "ftp://bad"}, token=TOK)
 chk("offers sync: плохой URL -> 400", s == 400, f11)
 s, f12 = call("/api/admin/offers/sync", {}, token=ml["token"])
 chk("offers sync: менеджеру запрещено -> 403", s == 403, f12)
+
+# --- задачи в сделках: постановка на дату/время, список по сроку, выполнение, права
+s, t1 = call("/api/deals/%d/tasks" % m1["deal_id"],
+             {"due_at": "2030-01-02T10:30", "comment": "Перезвонить по брони"}, token=TOK)
+chk("task created", s == 201 and t1.get("task_id"), t1)
+s, t2 = call("/api/deals/%d/tasks" % m1["deal_id"],
+             {"due_at": "2029-11-05T09:00", "comment": "Подтвердить даты заезда"}, token=TOK)
+chk("second task created", s == 201 and t2.get("task_id"), t2)
+s, dl = call("/api/deals/%d" % m1["deal_id"], token=TOK)
+dopen = [x for x in dl.get("tasks", []) if not x["done"]]
+chk("tasks visible in deal card, soonest first",
+    all(tid in [x["id"] for x in dl.get("tasks", [])] for tid in (t1["task_id"], t2["task_id"]))
+    and [x["due_at"] for x in dopen] == sorted(x["due_at"] for x in dopen),
+    [x["comment"] for x in dl.get("tasks", [])][:4])
+s, tl = call("/api/tasks", token=TOK)
+open_t = [x for x in tl["tasks"] if not x["done"]]
+chk("tasks list sorted by due_at asc",
+    s == 200 and [x["due_at"] for x in open_t] == sorted(x["due_at"] for x in open_t),
+    [(x["due_at"], x["comment"][:18]) for x in open_t[:4]])
+mine = [x for x in open_t if x["id"] in (t1["task_id"], t2["task_id"])]
+chk("tasks carry deal/client/assignee info", len(mine) == 2
+    and all(x["client_name"] and x["deal_id"] == m1["deal_id"] and x["assignee_name"] for x in mine),
+    [(x["client_name"], x["stage_name"], x["assignee_name"]) for x in mine])
+s, bad = call("/api/deals/%d/tasks" % m1["deal_id"], {"comment": "без даты"}, token=TOK)
+chk("task without due -> 400", s == 400, bad)
+s, bad = call("/api/deals/%d/tasks" % m1["deal_id"], {"due_at": "2030-01-02T10:30"}, token=TOK)
+chk("task without comment -> 400", s == 400, bad)
+s, bad = call("/api/deals/%d/tasks" % m1["deal_id"], {"due_at": "не дата", "comment": "x"}, token=TOK)
+chk("task with bad date -> 400", s == 400, bad)
+s, mses = call("/api/session", token=ml["token"])
+MARINA_ID = mses["user"]["id"]
+fd = not_marina["id"] if not_marina else m1["deal_id"]
+s, t3 = call("/api/deals/%d/tasks" % fd, {"due_at": "2030-01-03T12:00", "comment": "задача от марины"},
+             token=ml["token"])
+chk("manager task in foreign deal -> 403", s == 403, t3)
+s, mtasks = call("/api/tasks", token=ml["token"])
+chk("manager sees only own tasks", s == 200 and all(
+    x["deal_owner_id"] == MARINA_ID or x["assignee_id"] == MARINA_ID or x["user_id"] == MARINA_ID
+    for x in mtasks["tasks"]), "%d задач у марины" % len(mtasks["tasks"]))
+s, td = call("/api/tasks/%d" % t1["task_id"], {"done": True}, method="PATCH", token=TOK)
+chk("task marked done", s == 200 and td["task"]["done"] == 1, td.get("task", {}).get("done"))
+s, tl2 = call("/api/tasks", token=TOK)
+d1 = [x for x in tl2["tasks"] if x["id"] == t1["task_id"]]
+chk("done flag persisted with done_at", bool(d1) and d1[0]["done"] == 1 and bool(d1[0]["done_at"]), d1[:1])
+s, tu = call("/api/tasks/%d" % t1["task_id"], {"done": False}, method="PATCH", token=TOK)
+chk("task reopened", s == 200 and tu["task"]["done"] == 0, tu.get("task", {}).get("done"))
 
 # static
 r = json.dumps({"x": 1})

@@ -2,7 +2,7 @@
 const S = {
   user: null, meta: null, view: 'deals', cardTab: 'card', adminTab: 'sources',
   deals: [], stages: [], sources: [], users: [], filters: { q: '', source: '', owner: '' },
-  threads: [], threadId: null, clients: [], calls: [], stats: null, card: null,
+  threads: [], threadId: null, clients: [], calls: [], stats: null, card: null, tasks: [],
   admin: { users: [], sources: [], stages: [], settings: null }, log: [],
   clientFilter: { q: '', source: '', criteria: '' }, expanded: {}, newMode: false, ofm: null, sendLinks: null,
 };
@@ -63,6 +63,7 @@ async function goto(view, force) {
     if (view === 'deals') { const d = await api('/api/deals' + dealQuery()); Object.assign(S, { deals: d.deals, stages: d.stages, sources: d.sources, users: d.users }); }
     if (view === 'chats') { const d = await api('/api/chats'); S.threads = d.threads || []; if (!S.threadId || !S.threads.some((t) => t.deal_id === S.threadId)) S.threadId = S.threads[0] && S.threads[0].deal_id; if (S.threadId) await openCard(S.threadId, true); }
     if (view === 'clients') { const d = await api('/api/clients' + clientQuery()); S.clients = d.clients; }
+    if (view === 'tasks') { const d = await api('/api/tasks'); S.tasks = d.tasks; }
     if (view === 'calls') { const d = await api('/api/calls'); S.calls = d.calls; S.meta.telephony = d.telephony; }
     if (view === 'dash') S.stats = (await api('/api/stats'));
     if (view === 'admin') await loadAdmin(force);
@@ -105,7 +106,7 @@ function loginView() {
 }
 function rail() {
   const items = [
-    ['deals', 'Сделки'], ['chats', 'Чаты'], ['clients', 'Клиенты'], ['calls', 'Звонки'], ['dash', 'Дашборд'],
+    ['deals', 'Сделки'], ['chats', 'Чаты'], ['tasks', 'Задачи'], ['clients', 'Клиенты'], ['calls', 'Звонки'], ['dash', 'Дашборд'],
   ];
   if (['manage_users', 'manage_sources', 'manage_stages', 'manage_settings', 'view_reports'].some(can)) items.push(['admin', 'Админка']);
   const unread = (S.stats && S.stats.unread) || 0;
@@ -126,6 +127,7 @@ function topbar() {
 function pageView() {
   if (S.view === 'deals') return dealsPage();
   if (S.view === 'chats') return chatsPage();
+  if (S.view === 'tasks') return tasksPage();
   if (S.view === 'clients') return clientsPage();
   if (S.view === 'calls') return callsPage();
   if (S.view === 'dash') return dashPage();
@@ -192,6 +194,7 @@ function chatsPage() {
       <div><b>${esc(c.deal.client_name)}</b> <span class="badge-src">${esc(c.deal.source_name || '')}</span>
       <div style="font-size:12px;color:var(--muted)">${esc(c.deal.phone_pretty || '')} · этап: ${esc(c.deal.stage_name)} · ${esc(c.deal.owner_name || 'без ответственного')}</div></div>
       <button class="btn ghost sm" style="margin-left:auto" data-act="cardFromChat" data-id="${c.deal.id}">Карточка →</button></div>
+    <div class="chat-tasks">${tasksBlock(c)}</div>
     <div class="pane-body"><div class="msgs">${msgsHtml(c.messages)}</div></div>
     ${sendLinksBar(c.deal.id)}
     ${can('send_messages') ? `<div class="reply" style="margin-top:10px"><textarea class="inp" id="chatReply" placeholder="Ответить в чат площадки (Enter — отправить)"></textarea>
@@ -259,6 +262,60 @@ function sendLinksBar(dealId) {
       2) До этого клиенту ничего не уйдёт, пока вы не нажмёте «Отправить» в ${esc(name)}:</span>
     ${sl.links.map((l, i) => `<a class="btn${i ? ' ghost' : ''} sm" href="${esc(l.open_url)}" target="_blank" rel="noopener">${i + 1}. ${esc(l.name)}</a>`).join('')}
     <button class="btn ghost sm" data-act="dismissLinks">скрыть</button></div>`;
+}
+
+/* ---------------------------------------------------------------- задачи */
+const dayStart = (ts) => { const d = new Date(ts * 1000); d.setHours(0, 0, 0, 0); return d.getTime() / 1000; };
+const dayLabel = (ts) => new Date(ts * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', weekday: 'short' });
+const dueDefault = () => {  // завтра 10:00 в формате datetime-local
+  const d = new Date(Date.now() + 864e5), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T10:00`;
+};
+function tasksPage() {
+  const open = S.tasks.filter((t) => !t.done);
+  const done = S.tasks.filter((t) => t.done);
+  const t0 = dayStart(Date.now() / 1000), t1 = t0 + 86400, t2 = t0 + 2 * 86400;
+  const buckets = [];
+  const push = (label, rows, cls) => { if (rows.length) buckets.push({ label, rows, cls }); };
+  push('Просрочено', open.filter((t) => t.due_at < t0), 'overdue');
+  push('Сегодня', open.filter((t) => t.due_at >= t0 && t.due_at < t1));
+  push('Завтра', open.filter((t) => t.due_at >= t1 && t.due_at < t2));
+  const later = {};
+  open.filter((t) => t.due_at >= t2).forEach((t) => { const k = dayLabel(t.due_at); (later[k] = later[k] || []).push(t); });
+  Object.entries(later).forEach(([label, rows]) => buckets.push({ label, rows }));
+  const body = buckets.map((b) => `<tr class="task-group${b.cls ? ' ' + b.cls : ''}"><td colspan="5">${esc(b.label)}</td></tr>`
+    + b.rows.map(taskRow).join('')).join('');
+  const doneRows = done.map(taskRow).join('');
+  return `<div class="page"><div class="page-head"><div><h1>Задачи</h1>
+      <div class="sub">от ближайших к дальним · открытых: ${open.length} · выполненных: ${done.length}</div></div></div>
+    <table class="table"><thead><tr><th>Срок</th><th>Клиент / сделка</th><th>Задача</th><th>Исполнитель</th><th></th></tr></thead>
+      <tbody>${body || '<tr><td colspan="5" class="empty">открытых задач нет — поставьте задачу из карточки сделки или чата</td></tr>'}
+      ${doneRows ? `<tr class="task-group"><td colspan="5">Выполненные</td></tr>${doneRows}` : ''}</tbody></table></div>`;
+}
+function taskRow(t) {
+  const over = !t.done && t.due_at < Date.now() / 1000;
+  return `<tr class="${t.done ? 'task-done' : ''}" data-due="${t.due_at}">
+    <td style="white-space:nowrap">${dt(t.due_at)}${over ? ' <span class="pill bad">просрочено</span>' : ''}</td>
+    <td><b>${esc(t.client_name || '—')}</b><br><span style="font-size:11.5px;color:var(--muted)">сделка #${t.deal_id} · ${esc(t.stage_name || '')}</span></td>
+    <td>${esc(t.comment)}<br><span style="font-size:11px;color:var(--muted)">поставил(а) ${esc(t.creator_name || '—')} · ${dt(t.created)}</span></td>
+    <td>${esc(t.assignee_name || '—')}</td>
+    <td><div class="row-actions">
+      <button class="btn ghost sm" data-act="openDeal" data-id="${t.deal_id}">Открыть</button>
+      ${can('edit_clients') ? `<button class="btn ${t.done ? 'ghost' : ''} sm" data-act="taskDone" data-id="${t.id}" data-done="${t.done ? 0 : 1}">${t.done ? 'Вернуть' : '✓ Готово'}</button>` : ''}
+    </div></td></tr>`;
+}
+function tasksBlock(c) {  // общий блок для карточки сделки и окна чата
+  const list = (c.tasks || []).map((t) => `<div class="task-row${t.done ? ' done' : ''}">
+    <div class="task-due">${dt(t.due_at)}</div>
+    <div class="task-body"><div>${esc(t.comment)}</div>
+      <div class="task-meta">${t.done ? '✓ выполнена' : (t.due_at < Date.now() / 1000 ? '<span style="color:var(--red);font-weight:700">просрочено</span>' : 'в работе')} · ${esc(t.assignee_name || '')}</div></div>
+    ${can('edit_clients') ? `<button class="btn ghost sm" data-act="taskDone" data-id="${t.id}" data-done="${t.done ? 0 : 1}" title="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}">${t.done ? '↩' : '✓'}</button>` : ''}
+  </div>`).join('');
+  return `<div class="tasks">${list || '<div class="hint" style="margin:0 0 6px">задач нет — поставьте первую ниже</div>'}</div>
+    ${can('edit_clients') ? `<div class="task-form">
+      <input class="inp" id="taskDue" type="datetime-local" value="${dueDefault()}">
+      <input class="inp" id="taskComment" placeholder="Комментарий: перезвонить, подтвердить бронь…" style="flex:1">
+      <button class="btn" data-act="taskAdd" data-deal="${c.deal.id}">Поставить задачу</button></div>` : ''}`;
 }
 
 /* ---------------------------------------------------------------- clients */
@@ -335,9 +392,10 @@ function drawer() {
   if (!c) return '';
   const d = c.deal;
   const readonly = !can('edit_clients');
-  const tabs = [['card', 'Карточка'], ['chat', 'Чат'], ['calls', 'Звонки'], ['hist', 'История']];
+  const tabs = [['card', 'Карточка'], ['chat', 'Чат'], ['tasks', 'Задачи'], ['calls', 'Звонки'], ['hist', 'История']];
   let body = '';
   if (S.cardTab === 'card') body = cardForm(c, readonly);
+  if (S.cardTab === 'tasks') body = tasksBlock(c);
   if (S.cardTab === 'chat') body = `${sendLinksBar(d.id)}<div class="msgs">${msgsHtml(c.messages)}</div>
     ${can('send_messages') ? `<div class="reply"><textarea class="inp" id="chatReply" placeholder="Ответ гостю…"></textarea>
       <button class="btn" data-act="sendReply" data-target="chatReply">Отправить</button>
@@ -352,7 +410,7 @@ function drawer() {
   return `<div class="drawer"><div class="drawer-head">
       <div class="avatar">${esc(initials(d.client_name))}</div>
       <div><h2>${esc(d.client_name || 'Новый клиент')}</h2>
-        <div class="meta">${esc(d.phone_pretty || 'телефон не указан')} · ${esc(d.source_name || 'без источника')} · <span class="pill" style="background:${esc(d.stage_color)};color:#fff">${esc(d.stage_name)}</span></div></div>
+        <div class="meta">${esc(d.phone_pretty || 'телефон не указан')} · ${esc(d.source_name || 'без источника')}${d.listing_url ? ` · <a href="${esc(d.listing_url)}" target="_blank" rel="noopener">объявление</a>` : ''} · <span class="pill" style="background:${esc(d.stage_color)};color:#fff">${esc(d.stage_name)}</span></div></div>
       <button class="btn ghost sm" style="margin-left:auto" data-act="closeCard">✕</button></div>
     <div class="tabs">${tabs.map(([k, l]) => `<div class="tab${S.cardTab === k ? ' active' : ''}" data-act="cardTab" data-t="${k}">${l}</div>`).join('')}</div>
     <div class="drawer-body">${body}</div></div>`;
@@ -382,6 +440,7 @@ function cardForm(c, ro) {
     <div class="field"><label>Сумма сделки, ₽</label><input class="inp" id="cdPrice" type="number" value="${d.price || 0}"${dis}></div>
   </div>
   <div class="field"><label>Название сделки</label><input class="inp" id="cdTitle" value="${esc(d.title)}"${dis}></div>
+  <div class="field"><label>Ссылка на объявление</label><input class="inp" id="cdListing" value="${esc(d.listing_url || '')}" placeholder="https://www.avito.ru/…"${dis}></div>
   ${ro ? '<div class="hint">У вашей роли нет права «Редактировать карточки» — поля только для чтения.</div>' : ''}
   <div class="card-actions">
     ${ro ? '' : `<button class="btn" data-act="saveCard">Сохранить</button>`}
@@ -627,7 +686,7 @@ async function saveCard() {
     comment: $('clComment').value.trim(), criteria: pickedAll('.drawer', 0),
     directions: pickedAll('.drawer', 1),
   };
-  const deal = { stage_id: $('cdStage').value, owner_id: $('cdOwner').value, price: $('cdPrice').value, title: $('cdTitle').value.trim() };
+  const deal = { stage_id: $('cdStage').value, owner_id: $('cdOwner').value, price: $('cdPrice').value, title: $('cdTitle').value.trim(), listing_url: $('cdListing').value.trim() };
   await api('/api/clients/' + c.deal.client_id, body, 'PATCH');
   await api('/api/deals/' + c.deal.id, deal, 'PATCH');
   toast('Карточка сохранена');
@@ -692,6 +751,25 @@ const ACTS = {
       await api('/api/calls', { deal_id: S.card.deal.id, client_id: S.card.deal.client_id, phone: S.card.deal.phone_pretty,
         dir: 'out', status: $('ncStatus').value, dur: $('ncDur').value, note: $('ncNote').value.trim() });
       toast('Звонок записан'); await openCard(S.card.deal.id, true);
+    } catch (e) { toast(e.message, true); }
+  },
+  async taskAdd(el) {
+    const due = $('taskDue').value, comment = $('taskComment').value.trim();
+    if (!due) return toast('Укажите дату и время задачи', true);
+    if (!comment) return toast('Добавьте комментарий к задаче', true);
+    const dealId = el.dataset.deal || (S.card && S.card.deal.id);
+    try {
+      await api('/api/deals/' + dealId + '/tasks', { due_at: due, comment });
+      toast('Задача поставлена');
+      if (S.view === 'tasks') await goto('tasks'); else await openCard(dealId, true);
+    } catch (e) { toast(e.message, true); }
+  },
+  async taskDone(el) {
+    try {
+      await api('/api/tasks/' + el.dataset.id, { done: el.dataset.done === '1' }, 'PATCH');
+      toast(el.dataset.done === '1' ? 'Задача выполнена' : 'Задача возвращена в работу');
+      if (S.view === 'tasks') await goto('tasks');
+      else if (S.card) await openCard(S.card.deal.id, true);
     } catch (e) { toast(e.message, true); }
   },
   async sendReply(el) {
