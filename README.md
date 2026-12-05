@@ -28,7 +28,7 @@ python3 server.py                      # http://localhost:8080  (CRM_PORT=9000 p
 ## Тесты
 
 ```bash
-python3 selftest.py     # 107 проверок API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка, задачи
+python3 selftest.py     # 108 проверок API: авторизация, права, вебхуки, CRUD админки, единый чат, подборка, задачи
 node ui_smoke.mjs       # 58 проверок интерфейса в jsdom против живого сервера (нужен npm i jsdom)
 ```
 
