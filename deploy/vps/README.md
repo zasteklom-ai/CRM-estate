@@ -8,9 +8,13 @@
 
 ```bash
 cd /c/CRM-estate-main
-tar czf crm-deploy.tgz server.py integrations web deploy
+tar czf crm-deploy.tgz --exclude='__pycache__' --exclude='.avito_sync_state.json' \
+  server.py integrations web deploy
 scp crm-deploy.tgz root@<IP-сервера>:~/
 ```
+
+`--exclude` обязательны: `.avito_sync_state.json` — состояние синка Авито, у сервера оно своё,
+заливать локальное нельзя (переимпорт/пропуски сообщений).
 
 Если вход не под root — замените `root@` на своего пользователя.
 
@@ -51,10 +55,11 @@ bash deploy/vps/setup-https.sh ваш-поддомен.duckdns.org
 
 ```bash
 # на ПК:
-tar czf crm-deploy.tgz server.py integrations web deploy
+tar czf crm-deploy.tgz --exclude='__pycache__' --exclude='.avito_sync_state.json' \
+  server.py integrations web deploy
 scp crm-deploy.tgz root@<IP>:~/
 # на сервере:
-cd ~/crm && tar xzf ~/crm-deploy.tgz && systemctl restart crm
+cd ~/crm && tar xzf ~/crm-deploy.tgz && systemctl restart crm crm-avito-sync
 ```
 
 ## 5. Синхронизация Авито (служба crm-avito-sync)
